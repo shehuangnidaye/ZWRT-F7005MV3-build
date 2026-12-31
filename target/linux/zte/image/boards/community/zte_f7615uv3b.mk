@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0-only
 #
 # ZTE ZXHN F7615UV3b (China Unicom FTTR Wi-Fi 6 master gateway, HW V3.0, vid=63):
-#  - ZX279133 (133s, dual Cortex-A53), 512 MiB DDR (uniform 32 MiB PON NPU
-#    SE-DDR @ 0x91000000 + dedicated 32 MiB Wi-Fi WOE offload @ 0x93000000),
+#  - ZX279133 (133s, dual Cortex-A53), 512 MiB DDR (dedicated 32 MiB Wi-Fi
+#    WOE offload @ 0x93000000),
 #    256 MiB SPI-NAND (16 MiB raw FIT kernel @ 0x01700000 + 216 MiB shared
 #    dynamic UBI @ 0x02700000, preserving u-boot/others/parameter tags/wlan/
 #    usercfg/preplugin and the top 1 MiB SPI-NAND BBT region read-only).
@@ -26,8 +26,11 @@ define Device/zte_f7615uv3b
   DEVICE_PACKAGES += \
 	kmod-mt7915e \
 	kmod-mt7916-firmware \
+	kmod-zte-nnp-wed \
+	zte-nnp-wed-diag \
 	wpad-openssl \
-	zte-wlan-caldata
+	zte-wlan-caldata \
+	$(ZTE_WIFI_MESH_PACKAGES)
   SUPPORTED_DEVICES := zte,f7615uv3b zte,zxhn-f7615uv3b zte,f7615uv3
 endef
 TARGET_DEVICES += zte_f7615uv3b

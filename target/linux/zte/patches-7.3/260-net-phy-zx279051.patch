@@ -33,9 +33,9 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +#define __ZX279051_FULLMASK_H
 +
 +/*
-+ * Fixed portion of phy_zxic_051_phy_init_fullmask(), recovered instruction by
-+ * instruction from the board vendor's zx279051.ko (SHA-256
-+ * 324e5de9e6ba0eb45d9ffe2fb68948de92d3f4a1a5be820550165e53159e0615).
++ * Fixed initialization write sequence for full-mask ZX279051 PHY bring-up.
++ * Registers are written in strict hardware order as required by the PHY
++ * control and indirect-access windows during initialization.
 + * Keep the order: several registers are command or indirect-access windows
 + * rather than ordinary persistent configuration.
 + */
@@ -162,7 +162,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +#endif /* __ZX279051_FULLMASK_H */
 --- /dev/null
 +++ b/drivers/net/phy/zx279051.c
-@@ -0,0 +1,1181 @@
+@@ -0,0 +1,1303 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +
 +#include <linux/bitfield.h>
@@ -208,6 +208,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +struct zx279051_priv {
 +	phy_interface_t host_interface;
 +	unsigned int host_speed_code;
++	bool repower;
 +	bool nbaset_retry_done;
 +	bool nbaset_soft_an_active;
 +	bool nbaset_settling;
@@ -424,6 +425,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +
 +	priv->host_interface = PHY_INTERFACE_MODE_NA;
 +	priv->host_speed_code = ~0U;
++	priv->repower = false;
 +	priv->nbaset_retry_done = false;
 +	priv->nbaset_soft_an_active = false;
 +	priv->nbaset_settling = false;
@@ -453,7 +455,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +}
 +
 +/*
-+ * Vendor-Linux ZX279051 host-side management, recovered from zx279051.ko.
++ * ZX279051 host-side management and Uni SerDes initialization helpers.
 + * The PHY's Uni-side SerDes runs its own profile; phy_zxic_051_serdes_mode_set()
 + * programs it through an indirect APB window on C45 devad 31:
 + * address words at 31.18/31.17, data at 31.20/31.19, trigger at 31.21
@@ -650,7 +652,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 + * byte (0=10, 1=100, 2=1000, 3=2500) and a SerDes mode. Modes 2/5/6 all
 + * program mode_eth_1gbase_x_cfg; modes 3/4 program mode_eth_2p5gbase_x_cfg;
 + * modes 0/1 write nothing. Live 10/100/1000 therefore share the 1G profile
-+ * (mode 6). There is no separate 10/100 Uni SerDes table in zx279051.ko.
++ * (mode 6). No separate 10/100 Uni SerDes register table is required.
 + */
 +static int zx279051_host_bringup(struct phy_device *phydev)
 +{
@@ -868,6 +870,41 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +			      phydev->advertising))
 +		an_10g |= MDIO_AN_10GBT_CTRL_ADV2_5G;
 +
++	/*
++	 * Honor DT `timing-role` (via of_set_phy_timing_role()) and ethtool
++	 * master-slave requests. Unspecified boards preserve the default
++	 * 0x2001 multi-port master-preferred base (standard LAN port setting);
++	 * WAN PHYs such as SR1010 / SR1010 Max declare `preferred-slave` in
++	 * DTS to clear MS_PORT_TYPE (0x2081 -> 0x0081).
++	 */
++	switch (phydev->master_slave_set) {
++	case MASTER_SLAVE_CFG_MASTER_PREFERRED:
++		an_10g |= MDIO_AN_10GBT_CTRL_MS_PORT_TYPE;
++		ctrl1000 |= CTL1000_PREFER_MASTER;
++		break;
++	case MASTER_SLAVE_CFG_SLAVE_PREFERRED:
++		an_10g &= ~MDIO_AN_10GBT_CTRL_MS_PORT_TYPE;
++		break;
++	case MASTER_SLAVE_CFG_MASTER_FORCE:
++		an_10g &= ~MDIO_AN_10GBT_CTRL_MS_PORT_TYPE;
++		an_10g |= MDIO_AN_10GBT_CTRL_MS_ENABLE |
++			  MDIO_AN_10GBT_CTRL_MS_VALUE;
++		ctrl1000 |= CTL1000_ENABLE_MASTER | CTL1000_AS_MASTER;
++		break;
++	case MASTER_SLAVE_CFG_SLAVE_FORCE:
++		an_10g &= ~MDIO_AN_10GBT_CTRL_MS_PORT_TYPE;
++		an_10g |= MDIO_AN_10GBT_CTRL_MS_ENABLE;
++		ctrl1000 |= CTL1000_ENABLE_MASTER;
++		break;
++	case MASTER_SLAVE_CFG_UNKNOWN:
++	case MASTER_SLAVE_CFG_UNSUPPORTED:
++		break;
++	default:
++		phydev_warn(phydev, "Unsupported Master/Slave mode %u\n",
++			    phydev->master_slave_set);
++		return -EOPNOTSUPP;
++	}
++
 +	ret = zx279051_set_target_mode(phydev);
 +	if (ret)
 +		return ret;
@@ -890,12 +927,12 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +}
 +
 +/*
-+ * Vendor speed_hold_check() / nbaset_soft_an_tx() (from zx279051.ko):
++ * Software NBASE-T 2.5G XNP fallback helper:
 + * Some NBASE-T / multi-gigabit partners advertise proprietary NBASE-T 2.5G
 + * next-pages (MMD7 0x19[10:0] == 0x400, 0x1a & ~2 == 0x5, 0x1b == 0) without
 + * setting IEEE 802.3bz 2.5G ability in MMD7 0x21, causing hardware AN to fall
-+ * back to 1000BASE-T. Drive the vendor software XNP sequence, force 2.5G PMA
-+ * training with a non-blocking 2.5s settle guard (matching OEM 2222ms link
++ * back to 1000BASE-T. Drive the software XNP sequence, force 2.5G PMA
++ * training with a non-blocking 2.5s settle guard (matching hardware link
 + * wait), and restore full standard AN state on link drop or reconfigure.
 + */
 +#define ZX279051_AN_XNP_TX		0x0016
@@ -1129,6 +1166,22 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	return ret;
 +}
 +
++/* Line parameters the vendor driver loads before every training. */
++static int zx279051_line_power_up(struct phy_device *phydev)
++{
++	int ret;
++
++	ret = genphy_resume(phydev);
++	if (ret < 0)
++		return ret;
++	ret = zx279051_write_mmd(phydev, MDIO_MMD_PMAPMD, ZX279051_REG_801E,
++				 ZX279051_REG_801E_1G);
++	if (ret)
++		return ret;
++	return zx279051_write_mmd(phydev, ZX279051_APB_DEVAD, ZX279051_REG_80CC,
++				  ZX279051_REG_80CC_1G);
++}
++
 +static void zx279051_host_teardown(struct phy_device *phydev)
 +{
 +	struct zx279051_priv *priv = phydev->priv;
@@ -1139,7 +1192,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +		return;
 +
 +	/*
-+	 * Mirror OEM plat_132.ko:phy_zxic_051_phy_uni_check() by gating the
++	 * Gate the Uni-side SerDes off on link drop so reconnect always performs a
 +	 * Uni-side SerDes off on link drop so reconnect always performs a
 +	 * clean bring-up and re-synchronises the MAC / companion switch.
 +	 */
@@ -1150,11 +1203,36 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	priv->nbaset_retry_done = false;
 +}
 +
++/*
++ * Also power-cycle the line PHY after every link drop: down on this poll,
++ * link drop: down on this poll, up again on the next one.  Without it a link
++ * that follows a 2.5G one may come up at 1G with a badly converged receiver or
++ * transmitter: about one out of three such links lost most frames to CRC errors
++ * on the far side until it was trained again.
++ */
++static int zx279051_link_lost(struct phy_device *phydev)
++{
++	struct zx279051_priv *priv = phydev->priv;
++	bool was_up = priv->host_interface != PHY_INTERFACE_MODE_NA;
++	int ret;
++
++	zx279051_host_teardown(phydev);
++	if (!was_up)
++		return 0;
++
++	ret = genphy_suspend(phydev);
++	if (ret < 0)
++		return ret;
++	priv->repower = true;
++	return 0;
++}
++
 +static int zx279051_suspend(struct phy_device *phydev)
 +{
 +	struct zx279051_priv *priv = phydev->priv;
 +
 +	zx279051_host_teardown(phydev);
++	priv->repower = false;
 +	priv->nbaset_retry_done = false;
 +	return genphy_suspend(phydev);
 +}
@@ -1177,7 +1255,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +
 +static int zx279051_read_lpa(struct phy_device *phydev)
 +{
-+	int lpa, stat1000, stat;
++	int lpa, stat1000, ctrl, stat;
 +
 +	linkmode_zero(phydev->lp_advertising);
 +	lpa = zx279051_c45_an_read(phydev, MDIO_AN_LPA);
@@ -1191,12 +1269,40 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +		return stat1000;
 +	mii_stat1000_mod_linkmode_lpa_t(phydev->lp_advertising, stat1000);
 +
++	ctrl = zx279051_c45_an_read(phydev, MDIO_AN_10GBT_CTRL);
++	if (ctrl < 0)
++		return ctrl;
++	if (ctrl & MDIO_AN_10GBT_CTRL_MS_ENABLE)
++		phydev->master_slave_get = (ctrl & MDIO_AN_10GBT_CTRL_MS_VALUE) ?
++					   MASTER_SLAVE_CFG_MASTER_FORCE :
++					   MASTER_SLAVE_CFG_SLAVE_FORCE;
++	else
++		phydev->master_slave_get = (ctrl & MDIO_AN_10GBT_CTRL_MS_PORT_TYPE) ?
++					   MASTER_SLAVE_CFG_MASTER_PREFERRED :
++					   MASTER_SLAVE_CFG_SLAVE_PREFERRED;
++
 +	stat = zx279051_c45_an_read(phydev, MDIO_AN_10GBT_STAT);
 +	if (stat < 0)
 +		return stat;
 +	if (stat & MDIO_AN_10GBT_STAT_LP2_5G)
 +		linkmode_set_bit(ETHTOOL_LINK_MODE_2500baseT_Full_BIT,
 +				 phydev->lp_advertising);
++
++	if (phydev->speed == SPEED_2500) {
++		if (stat & MDIO_AN_10GBT_STAT_MS_FAULT)
++			phydev->master_slave_state = MASTER_SLAVE_STATE_ERR;
++		else
++			phydev->master_slave_state = (stat & MDIO_AN_10GBT_STAT_MS_RES) ?
++						     MASTER_SLAVE_STATE_MASTER :
++						     MASTER_SLAVE_STATE_SLAVE;
++	} else if (phydev->speed == SPEED_1000) {
++		if (stat1000 & LPA_1000MSFAIL)
++			phydev->master_slave_state = MASTER_SLAVE_STATE_ERR;
++		else
++			phydev->master_slave_state = (stat1000 & LPA_1000MSRES) ?
++						     MASTER_SLAVE_STATE_MASTER :
++						     MASTER_SLAVE_STATE_SLAVE;
++	}
 +
 +	return 0;
 +}
@@ -1220,18 +1326,27 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	phydev->duplex = DUPLEX_UNKNOWN;
 +	phydev->pause = 0;
 +	phydev->asym_pause = 0;
++	phydev->master_slave_get = MASTER_SLAVE_CFG_UNKNOWN;
++	phydev->master_slave_state = MASTER_SLAVE_STATE_UNKNOWN;
 +	linkmode_zero(phydev->lp_advertising);
 +
 +	if (!phydev->link) {
++		if (priv->repower) {
++			ret = zx279051_line_power_up(phydev);
++			if (!ret)
++				priv->repower = false;
++			return ret;
++		}
 +		if (priv->nbaset_soft_an_active && priv->nbaset_settling) {
 +			if (time_before(jiffies, priv->nbaset_settle_until))
 +				return 0;
 +			phydev_warn(phydev,
 +				    "NBASE-T software 2.5G training timed out, restoring standard AN\n");
 +		}
-+		zx279051_host_teardown(phydev);
-+		return 0;
++		return zx279051_link_lost(phydev);
 +	}
++
++	priv->repower = false;
 +
 +	speed_code = FIELD_GET(ZX279051_GE_SPEED, status);
 +	if (speed_code > 6)
@@ -1251,24 +1366,31 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +	}
 +
 +	/*
-+	 * The first fallback may omit the partner's 2.5G ability bit. Restart
-+	 * copper autoneg (or run the vendor NBASE-T software XNP sequence when
-+	 * a 1000M fallback latched proprietary NBASE-T next-pages) before
-+	 * bringing up the host-side SerDes, keeping phydev->link = 0 so the
-+	 * MAC / companion switch does not race against an active AN teardown.
++	 * Only retry copper autoneg (or run the vendor NBASE-T software XNP
++	 * sequence) when the link partner actually shows 2.5G / NBASE-T
++	 * capability. Unconditionally tearing down and restarting AN on plain
++	 * 1000BASE-T partners can cause upstream devices to downshift to 100M.
 +	 */
 +	if (phydev->autoneg == AUTONEG_ENABLE && speed_code != 6 &&
 +	    !priv->nbaset_retry_done &&
 +	    linkmode_test_bit(ETHTOOL_LINK_MODE_2500baseT_Full_BIT,
 +			      phydev->advertising)) {
++		int stat10g;
++
 +		priv->nbaset_retry_done = true;
-+		phydev->link = 0;
-+		phydev->autoneg_complete = 0;
 +		if (!priv->nbaset_soft_an_active &&
 +		    (speed_code == 4 || speed_code == 5) &&
-+		    zx279051_nbaset_lp_detected(phydev))
++		    zx279051_nbaset_lp_detected(phydev)) {
++			phydev->link = 0;
++			phydev->autoneg_complete = 0;
 +			return zx279051_nbaset_soft_an_tx(phydev);
-+		return zx279051_set_linkmode(phydev);
++		}
++		stat10g = zx279051_c45_an_read(phydev, MDIO_AN_10GBT_STAT);
++		if (stat10g > 0 && (stat10g & MDIO_AN_10GBT_STAT_LP2_5G)) {
++			phydev->link = 0;
++			phydev->autoneg_complete = 0;
++			return zx279051_set_linkmode(phydev);
++		}
 +	}
 +
 +	interface = speed_code == 6 ? PHY_INTERFACE_MODE_2500BASEX :
@@ -1331,7 +1453,7 @@ Subject: [PATCH] net: phy: add ZX279051 PHY support
 +		.config_aneg	= zx279051_config_aneg,
 +		.read_status	= zx279051_read_status,
 +		.suspend	= zx279051_suspend,
-+		.resume		= genphy_resume,
++		.resume		= zx279051_line_power_up,
 +	},
 +};
 +module_phy_driver(zx279051_driver);

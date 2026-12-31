@@ -3,12 +3,23 @@
 # ZTE ZX279133 / ZX279132 unified sysupgrade:
 #   - SR1010 (zte,zx279133-sr1010): vendor-format package flashed to the
 #     inactive slot via zte-fwslot, shared overlay in Plugin/.owrt.
+#   - SR7420 (zte,zx279133-sr7420): vendor-format package (the same file the
+#     vendor `fw_flashing` installs) written to the *running* 80 MiB slot via
+#     `zte-fwslot flash-current`.  The 512-byte version header lives at the
+#     fixed offset slot+0x43E0000; zte-fwslot erases it first, writes the
+#     encrypted body, then rewrites the header, so an interrupted upgrade
+#     boots the other slot.  Falling back to `-s 1` keeps sysupgrade usable
+#     when the running slot cannot be reported.
 #   - SR1010 Max (zte,zx279133-sr1010-max): 16 MiB SR1010 kernel slot
 #     (`kernel` @ 0x600000 via `zte-fwslot flash-single`) + 106 MiB shared
 #     dynamic UBI (`ubi` @ 0x1600000 via `nand_do_upgrade` with CI_KERNPART=none).
 #   - Standard OpenWrt NAND/UBI boards (e.g. ZTE ZXHN F7005MV3 / G7615AV5 with raw
 #     `kernel` MTD + shared `ubi` dynamic `rootfs` & `rootfs_data` volumes):
 #     upstream sysupgrade-tar via /lib/upgrade/nand.sh (`nand_do_upgrade`).
+#   - ZTE ZXEN G100S/G100P-17N3 (512M and 256M, selected by MTD geometry):
+#     same raw `kernel` + shared `ubi`, but only sysupgrade-tar images are
+#     accepted, the layout is checked, UBI is written first and the kernel
+#     last with a read-back check, and a half-written flash is never rebooted.
 #   - Dual-UBI Syzygy boards (e.g. ZX279132 ZTE ZXHN G7615 `prod-single-104`
 #     with `kernel` MTD + single-volume `rootfs` UBI + dedicated `rootfs_data`
 #     UBI): atomic pre-verified `kernel` FIT + `rootfs` UBI (`UBI#` or `hsqs`)
@@ -22,7 +33,7 @@
 #         (`rootfs_size>0`, e.g. `initramfs-factory.bin` or Slot A rollback)
 #         flashed to `kernel1` with automatic `ubi0:rootfs` cleanup.
 
-RAMFS_COPY_BIN='zte-fwslot nandwrite flash_erase ubiattach ubidetach ubiformat ubimkvol ubirmvol ubirsvol ubiupdatevol ubiblock'
+RAMFS_COPY_BIN='zte-fwslot nandwrite nanddump flash_erase sha256sum head ubiattach ubidetach ubiformat ubimkvol ubirmvol ubirsvol ubiupdatevol ubiblock'
 
 zte_board_name() {
 	local name
@@ -47,91 +58,56 @@ zte_is_sr1010_vendor_pkg() {
 	[ "$magic" = "999999994444444455555555aaaaaaaa" ]
 }
 
-zte_sr1010_max_check_image() {
+zte_sr1010_max_verify_env() {
+	local kmtd umtd kcnt kofs
+
+	if [ ! -r /proc/device-tree/chosen/zwrt,uboot-version ] && \
+	   [ ! -r /proc/device-tree/chosen/syzygy,uboot-version ]; then
+		v "SR1010 Max standard sysupgrade requires zwrt-uboot (/chosen/zwrt,uboot-version missing); flash untouched"
+		return 1
+	fi
+
+	kcnt="$(awk -F'"' '$2=="kernel"{n++} END{print n+0}' /proc/mtd 2>/dev/null)"
+	kmtd="$(find_mtd_index kernel)"
+	umtd="$(find_mtd_index ubi)"
+	if [ "${kcnt:-0}" -ne 1 ] || [ -z "$kmtd" ] || [ -z "$umtd" ]; then
+		v "SR1010 Max requires unique kernel and ubi MTD partitions (kernel_count=${kcnt:-0}); flash untouched"
+		return 1
+	fi
+
+	if ! zte_mtd_is_writeable "$kmtd" || ! zte_mtd_is_writeable "$umtd"; then
+		v "SR1010 Max target MTD partition (kernel=mtd${kmtd}, ubi=mtd${umtd}) is read-only; flash untouched"
+		return 1
+	fi
+
+	if [ ! -r "/sys/class/mtd/mtd${kmtd}/offset" ]; then
+		v "cannot verify kernel MTD offset (/sys/class/mtd/mtd${kmtd}/offset unreadable); flash untouched"
+		return 1
+	fi
+
+	kofs="$(cat "/sys/class/mtd/mtd${kmtd}/offset" 2>/dev/null)"
+	if [ -z "$kofs" ] || [ "$((kofs))" -ne 7864320 ]; then
+		v "SR1010 Max kernel partition starts at ${kofs:-unknown}, expected 7864320 (0x780000); refusing upgrade to protect 0x600000..0x780000"
+		return 1
+	fi
+
+	return 0
+}
+
+zte_sr1010_max_verify_tar() {
 	local img="$1"
-	local board cmd board_dir ktmp="/tmp/sr1010-max-kcheck.$$"
-	local kmtd kpart_sz kimg_sz rootfs_type rootfs_sz rc=0
+	local board cmd board_dir kmtd kpart_sz kimg_sz kmagic rootfs_type rootfs_sz
 
 	if zte_is_sr1010_vendor_pkg "$img"; then
-		v "SR1010 Max uses a one-way merged 122 MiB partition layout; dual-slot/vendor packages are permanently refused (restore backed-up MTD partitions to return to dual-slot layout)"
+		v "SR1010 Max uses the merged 122 MiB layout; dual-slot packages are permanently refused"
 		return 74
 	fi
 
 	kmtd="$(find_mtd_index kernel)"
-	if [ -z "$kmtd" ] || [ -z "$(find_mtd_index ubi)" ]; then
-		v "SR1010 Max kernel/ubi MTD partitions not found"
-		return 1
-	fi
-
 	board="$(zte_board_name)"
+	CI_KERNPART="kernel"
+	CI_UBIPART="ubi"
 	nand_do_platform_check "$board" "$img" || return 1
-
-	cmd="$(identify_if_gzip "$img")cat"
-	board_dir="$($cmd < "$img" | tar tf - 2>/dev/null | grep -m 1 '^sysupgrade-.*/$')"
-	board_dir="${board_dir%/}"
-	if [ -z "$board_dir" ]; then
-		v "sysupgrade tar is missing sysupgrade-<board>/ directory"
-		return 1
-	fi
-
-	rootfs_sz="$( ($cmd < "$img" | tar xOf - "$board_dir/root" | wc -c) 2>/dev/null )"
-	rootfs_type="$(identify_tar "$img" "$cmd" "$board_dir/root")"
-	if [ -z "$rootfs_sz" ] || [ "$((rootfs_sz))" -le 0 ] || \
-	   [ "$rootfs_type" != "squashfs" -a "$rootfs_type" != "ubifs" ]; then
-		v "sysupgrade tar is missing a valid rootfs image in $board_dir/root (type=${rootfs_type:-none})"
-		return 1
-	fi
-
-	if ! $cmd < "$img" | tar xOf - "$board_dir/kernel" > "$ktmp" 2>/dev/null || [ ! -s "$ktmp" ]; then
-		rm -f "$ktmp"
-		v "sysupgrade tar is missing $board_dir/kernel"
-		return 1
-	fi
-
-	if ! zte-fwslot check-kernel "$ktmp"; then
-		rm -f "$ktmp"
-		v "invalid SR1010 Max kernel-slot image in $board_dir/kernel"
-		return 1
-	fi
-
-	if [ -r "/sys/class/mtd/mtd${kmtd}/size" ]; then
-		kpart_sz="$(cat "/sys/class/mtd/mtd${kmtd}/size" 2>/dev/null)"
-		kimg_sz="$(wc -c < "$ktmp" 2>/dev/null)"
-		if [ -n "$kpart_sz" ] && [ -n "$kimg_sz" ] && [ "$((kimg_sz))" -gt "$((kpart_sz))" ]; then
-			v "kernel-slot image ($kimg_sz bytes) exceeds kernel partition ($kpart_sz bytes)"
-			rc=1
-		fi
-	fi
-
-	rm -f "$ktmp"
-	return "$rc"
-}
-
-zte_sr1010_max_do_upgrade() {
-	local img="$1"
-	local kmtd kdev cmd board_dir ktmp="/tmp/sr1010-max-kernel.bin"
-	local kpart_sz kimg_sz rootfs_type rootfs_sz
-
-	if zte_is_sr1010_vendor_pkg "$img"; then
-		v "refusing dual-slot/vendor image on SR1010 Max (one-way layout; restore backed-up MTD partitions to revert)"
-		return 1
-	fi
-
-	kmtd="$(find_mtd_index kernel)"
-	[ -n "$kmtd" ] || {
-		v "kernel MTD partition not found"
-		return 1
-	}
-	kdev="/dev/mtd${kmtd}"
-	[ -c "$kdev" ] || {
-		v "MTD character device $kdev not found"
-		return 1
-	}
-
-	[ -n "$(find_mtd_index ubi)" ] || {
-		v "ubi MTD partition not found"
-		return 1
-	}
 
 	cmd="$(identify_if_gzip "$img")cat"
 	nand_verify_tar_file "$img" "$cmd" || {
@@ -141,10 +117,10 @@ zte_sr1010_max_do_upgrade() {
 
 	board_dir="$($cmd < "$img" | tar tf - 2>/dev/null | grep -m 1 '^sysupgrade-.*/$')"
 	board_dir="${board_dir%/}"
-	[ -n "$board_dir" ] || {
-		v "sysupgrade tar is missing board directory; flash untouched"
+	if [ -z "$board_dir" ]; then
+		v "sysupgrade tar is missing sysupgrade-<board>/ directory; flash untouched"
 		return 1
-	}
+	fi
 
 	rootfs_sz="$( ($cmd < "$img" | tar xOf - "$board_dir/root" | wc -c) 2>/dev/null )"
 	rootfs_type="$(identify_tar "$img" "$cmd" "$board_dir/root")"
@@ -154,48 +130,58 @@ zte_sr1010_max_do_upgrade() {
 		return 1
 	fi
 
-	rm -f "$ktmp"
-	if ! $cmd < "$img" | tar xOf - "$board_dir/kernel" > "$ktmp" || [ ! -s "$ktmp" ]; then
-		rm -f "$ktmp"
-		v "failed to extract $board_dir/kernel from sysupgrade tar; flash untouched"
+	kmagic="$($cmd < "$img" | tar xOf - "$board_dir/kernel" 2>/dev/null | dd bs=4 count=1 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"')"
+	if [ "$kmagic" != "d00dfeed" ]; then
+		v "SR1010 Max expects a raw FIT kernel (d00dfeed), got ${kmagic:-none}; refusing legacy kernel-slot image"
+		return 74
+	fi
+
+	kimg_sz="$( ($cmd < "$img" | tar xOf - "$board_dir/kernel" | wc -c) 2>/dev/null )"
+	if [ -z "$kimg_sz" ] || [ "$((kimg_sz))" -le 0 ]; then
+		v "sysupgrade tar has empty $board_dir/kernel; flash untouched"
 		return 1
 	fi
 
-	if ! zte-fwslot check-kernel "$ktmp"; then
-		rm -f "$ktmp"
-		v "kernel-slot verification failed; flash untouched"
-		return 1
-	fi
-
-	if [ -r "/sys/class/mtd/mtd${kmtd}/size" ]; then
+	if [ -n "$kmtd" ] && [ -r "/sys/class/mtd/mtd${kmtd}/size" ]; then
 		kpart_sz="$(cat "/sys/class/mtd/mtd${kmtd}/size" 2>/dev/null)"
-		kimg_sz="$(wc -c < "$ktmp" 2>/dev/null)"
-		if [ -n "$kpart_sz" ] && [ -n "$kimg_sz" ] && [ "$((kimg_sz))" -gt "$((kpart_sz))" ]; then
-			rm -f "$ktmp"
-			v "kernel-slot image ($kimg_sz bytes) exceeds kernel partition ($kpart_sz bytes); flash untouched"
-			return 1
+		if [ -n "$kpart_sz" ] && [ "$((kimg_sz))" -gt "$((kpart_sz))" ]; then
+			v "FIT kernel ($kimg_sz bytes) exceeds kernel partition ($kpart_sz bytes); flash untouched"
+			return 74
 		fi
 	fi
 
-	v "Flashing SR1010 Max kernel slot ($kdev)..."
-	if ! zte-fwslot flash-single "$kdev" "$ktmp"; then
-		rm -f "$ktmp"
-		v "failed to flash SR1010 Max kernel slot ($kdev)"
-		return 1
-	fi
-	rm -f "$ktmp"
-	sync
+	return 0
+}
 
-	CI_KERNPART="none"
+zte_sr1010_max_check_image() {
+	local img="$1"
+
+	if zte_is_sr1010_vendor_pkg "$img"; then
+		v "SR1010 Max uses the merged 122 MiB layout; dual-slot packages are permanently refused"
+		return 74
+	fi
+
+	# Return 74 (non-forceable) when zwrt-uboot or the 0x780000 kernel offset is absent.
+	zte_sr1010_max_verify_env || return 74
+	zte_sr1010_max_verify_tar "$img"
+}
+
+zte_sr1010_max_do_upgrade() {
+	local img="$1"
+
+	zte_sr1010_max_verify_env || return 1
+	zte_sr1010_max_verify_tar "$img" || return 1
+
+	CI_KERNPART="kernel"
 	CI_UBIPART="ubi"
 	nand_do_upgrade "$img"
 }
 
 zte_onu_check_kernel_slot() {
 	local img="$1"
-	local img_size magic flag0 flag1 fit_total_sz fit_sz aligned_fit
+	local img_size magic flag0 flag1 flag_dcmg150 fit_total_sz fit_sz aligned_fit
 	local fit_ofs fit_magic rootfs_ofs total_sz rootfs_sz
-	local mtd_idx erasesz part_sz max_sz
+	local mtd_idx erasesz part_sz max_sz board
 
 	[ -f "$img" ] || {
 		v "ZTE ONU kernel-slot file not found: $img"
@@ -225,10 +211,22 @@ zte_onu_check_kernel_slot() {
 	rootfs_sz="$(zte_le32 "$img" 27)" || return 1
 	flag1="$(zte_le32 "$img" 67)" || return 1
 
-	[ "$flag0" -eq 1 ] && [ "$flag1" -eq 1 ] || {
-		v "invalid ZTE ONU kernel-slot header flags ($flag0/$flag1)"
+	[ "$flag0" -eq 1 ] || {
+		v "invalid ZTE ONU kernel-slot primary header flag ($flag0)"
 		return 1
 	}
+
+	board="$(zte_board_name)"
+	if [ "$board" = "cmdc,dcmg150" ]; then
+		flag_dcmg150="$(zte_le32 "$img" 83)" || return 1
+		if [ "$flag_dcmg150" -ne 1 ] || [ "$flag1" -ne 0 ]; then
+			v "invalid DCMG150 kernel-slot header flags (0x10c=$flag1 0x14c=$flag_dcmg150)"
+			return 1
+		fi
+	elif [ "$flag1" -ne 1 ]; then
+		v "invalid ZTE ONU kernel-slot header flags ($flag0/$flag1)"
+		return 1
+	fi
 
 	[ "$fit_ofs" -eq 480 ] || {
 		v "invalid ZTE ONU FIT header offset ($fit_ofs)"
@@ -655,13 +653,13 @@ zte_ubi_reset_overlay() {
 
 zte_dual_ubi_norm_board() {
 	case "$1" in
-		zte,g7615-cu|zte,g7615-ct|zte,g7615-cmcc|zte,hx5-fm1pro) echo "zte,g7615" ;;
+		zte,g7615-cu|zte,g7615-ct|zte,g7615-cmcc) echo "zte,g7615" ;;
 		*) echo "$1" ;;
 	esac
 }
 
 zte_dual_ubi_check_bootloader() {
-	local ub_mtd ub_dev ub_ascii
+	local ub_mtd ub_dev ub_ascii tr_cmd
 
 	ub_mtd="$(find_mtd_index u-boot)"
 	[ -n "$ub_mtd" ] || ub_mtd="$(find_mtd_index uboot)"
@@ -674,7 +672,14 @@ zte_dual_ubi_check_bootloader() {
 	# before u-boot-env @ 0x280000): OEM Stage-2 lives at ~0x0..0x1c0000
 	# while Syzygy U-Boot 2025.01 (M6.16-OPEN / M6.17-OPEN) may either
 	# replace Stage-2 or chainload from 0x1c0000..0x240000.
-	ub_ascii="$(dd if="$ub_dev" bs=65536 count=40 2>/dev/null | LC_ALL=C tr '\0' '\n' | LC_ALL=C tr -cd '\40-\176\12')"
+	# Stage2 ramfs copies /bin/busybox and sed, but does not install a
+	# standalone tr symlink.
+	if [ -x /bin/busybox ]; then
+		tr_cmd="/bin/busybox tr"
+	else
+		tr_cmd="tr"
+	fi
+	ub_ascii="$(dd if="$ub_dev" bs=65536 count=40 2>/dev/null | LC_ALL=C $tr_cmd '\0' '\n' | LC_ALL=C $tr_cmd -cd '\40-\176\12')"
 	case "$ub_ascii" in
 		*"U-Boot 2016.01"*)
 			case "$ub_ascii" in
@@ -1071,11 +1076,483 @@ zte_mtd_is_writeable() {
 	[ -n "$flags" ] && [ $(( flags & 0x400 )) -ne 0 ]
 }
 
+# ZTE ZXEN G100S/G100P-17N3: raw FIT "kernel" (16 MiB) + shared "ubi".
+# The layout is selected by its MTD geometry, not by a board-name list:
+#   512M: kernel @0x1c00000 + 464 MiB ubi @0x2c00000 (Heroicus 464 MiB
+#         layout, same board name and compat 2.0 as the fork)
+#   256M: kernel @0x1700000 + 213 MiB ubi @0x2700000 (compat 1.0)
+# U-Boot reads 0xf00000 bytes of the kernel partition. The write order
+# follows the Heroicus fork (GPL-2.0-only): UBI first, kernel last.
+ZTE_G100_BOARD_DIR=""
+ZTE_G100_KERNEL_MAX=$((0xf00000))
+ZTE_G100_KTMP="/tmp/zte-g100-kernel.itb"
+
+# Print 512 or 256 for a known G100 geometry, nothing otherwise.
+zte_g100_layout_kind() {
+	local k="$1" u="$2" ksize kofs usize uofs v
+
+	[ -n "$k" ] && [ -n "$u" ] || return 1
+	ksize="$(cat "/sys/class/mtd/mtd${k}/size" 2>/dev/null)"
+	kofs="$(cat "/sys/class/mtd/mtd${k}/offset" 2>/dev/null)"
+	usize="$(cat "/sys/class/mtd/mtd${u}/size" 2>/dev/null)"
+	uofs="$(cat "/sys/class/mtd/mtd${u}/offset" 2>/dev/null)"
+
+	for v in "$k" "$u" "$ksize" "$kofs" "$usize" "$uofs"; do
+		case "$v" in ""|*[!0-9]*) return 1 ;; esac
+	done
+
+	case "$(printf '%x:%x:%x:%x' "$ksize" "$kofs" "$usize" "$uofs")" in
+	1000000:1c00000:1d000000:2c00000) echo 512 ;;
+	1000000:1700000:d500000:2700000) echo 256 ;;
+	*) return 1 ;;
+	esac
+}
+
+# Find a partition by name and check its size, offset and write flag.
+# Sets ZTE_G100_IDX.
+zte_g100_check_part() {
+	local name="$1" want_size="$2" want_ofs="$3"
+	local idx size ofs
+
+	ZTE_G100_IDX=""
+	idx="$(find_mtd_index "$name")"
+	case "$idx" in
+	""|*[!0-9]*)
+		v "G100: \"$name\" MTD partition not found (or not unique)"
+		return 1
+		;;
+	esac
+
+	size="$(sed -n "s/^mtd${idx}: \([0-9a-fA-F]*\) .*/\1/p" /proc/mtd)"
+	if [ -z "$size" ] || [ $((0x$size)) -ne $((want_size)) ]; then
+		v "G100: mtd${idx} \"$name\" size 0x${size:-?} is not $want_size"
+		return 1
+	fi
+
+	ofs="$(cat "/sys/class/mtd/mtd${idx}/offset" 2>/dev/null)"
+	case "$ofs" in
+	""|*[!0-9]*)
+		v "G100: cannot read the offset of mtd${idx} \"$name\""
+		return 1
+		;;
+	esac
+	if [ "$ofs" -ne $((want_ofs)) ]; then
+		v "G100: mtd${idx} \"$name\" offset $ofs is not $((want_ofs)) ($want_ofs)"
+		return 1
+	fi
+
+	if ! zte_mtd_is_writeable "$idx" || [ ! -c "/dev/mtd${idx}" ]; then
+		v "G100: mtd${idx} \"$name\" is read-only or has no /dev node"
+		return 1
+	fi
+
+	ZTE_G100_IDX="$idx"
+}
+
+# Sets ZTE_G100_KMTD and ZTE_G100_UMTD.
+zte_g100_check_layout() {
+	local k u kind
+
+	ZTE_G100_KMTD=""
+	ZTE_G100_UMTD=""
+
+	k="$(find_mtd_index kernel)"
+	u="$(find_mtd_index ubi)"
+	kind="$(zte_g100_layout_kind "$k" "$u")" || return 1
+
+	case "$kind" in
+	512)
+		zte_g100_check_part kernel 0x1000000 0x1c00000 || return 1
+		ZTE_G100_KMTD="$ZTE_G100_IDX"
+		zte_g100_check_part ubi 0x1d000000 0x2c00000 || return 1
+		ZTE_G100_UMTD="$ZTE_G100_IDX"
+		;;
+	256)
+		zte_g100_check_part kernel 0x1000000 0x1700000 || return 1
+		ZTE_G100_KMTD="$ZTE_G100_IDX"
+		zte_g100_check_part ubi 0xd500000 0x2700000 || return 1
+		ZTE_G100_UMTD="$ZTE_G100_IDX"
+		;;
+	esac
+
+	ZTE_G100_BOARD_DIR="sysupgrade-$(zte_board_name | sed 's/,/_/g')"
+}
+
+# Static checks of the image; nothing is written. Bare FIT/UBI/UBIFS images
+# are refused: nand.sh would put them into UBI and delete the rootfs while
+# U-Boot keeps booting the raw "kernel" partition.
+zte_g100_check_image() {
+	local img="$1"
+	local cmd ftype ksz ktype rsz rtype
+
+	zte_g100_check_layout || {
+		v "G100: flash layout is not a supported G100 kernel+ubi layout; refusing"
+		return 1
+	}
+
+	cmd="$(identify_if_gzip "$img")cat"
+	ftype="$(identify "$img" "$cmd" "")"
+	case "$ftype" in
+	fit|ubi|ubifs|squashfs)
+		v "G100: refusing a bare $ftype image; use the *-squashfs-sysupgrade.bin"
+		return 1
+		;;
+	esac
+
+	if ! ($cmd < "$img" | tar tf - 2>/dev/null) | grep -qx "$ZTE_G100_BOARD_DIR/"; then
+		v "G100: not a sysupgrade tar for this board (no $ZTE_G100_BOARD_DIR/)"
+		return 1
+	fi
+
+	nand_do_platform_check "$(zte_board_name)" "$img" || return 1
+
+	ktype="$(identify_tar "$img" "$cmd" "$ZTE_G100_BOARD_DIR/kernel")"
+	if [ "$ktype" != "fit" ]; then
+		v "G100: kernel in the image is not a FIT (${ktype:-missing})"
+		return 1
+	fi
+
+	ksz="$( ($cmd < "$img" | tar xOf - "$ZTE_G100_BOARD_DIR/kernel" | wc -c) 2>/dev/null )"
+	case "$ksz" in
+	""|*[!0-9]*) ksz=0 ;;
+	esac
+	if [ "$ksz" -le 0 ] || [ "$ksz" -gt "$ZTE_G100_KERNEL_MAX" ]; then
+		v "G100: kernel size $ksz is not within 1..$ZTE_G100_KERNEL_MAX (U-Boot reads 0xf00000)"
+		return 1
+	fi
+
+	rsz="$( ($cmd < "$img" | tar xOf - "$ZTE_G100_BOARD_DIR/root" | wc -c) 2>/dev/null )"
+	rtype="$(identify_tar "$img" "$cmd" "$ZTE_G100_BOARD_DIR/root")"
+	case "$rsz" in
+	""|*[!0-9]*) rsz=0 ;;
+	esac
+	if [ "$rsz" -le 0 ] || [ "$rtype" != "squashfs" ]; then
+		v "G100: root in the image is not squashfs (${rtype:-missing})"
+		return 1
+	fi
+
+	return 0
+}
+
+# Quiesce or resume the G100 shared-SPIFC 74HC595 panel LED shift register
+# around multi-op SPI-NAND erase/write sequences so indicate_upgrade timer
+# blinks cannot switch PINMUX[3] (p3-9 SCLK / p3-11 MOSI) between WREN and
+# PROG_LOAD/PROG_EXEC/BLK_ERASE.
+zte_g100_leds_quiesce() {
+	local mode="$1" t q
+
+	if [ "$mode" = "1" ]; then
+		for t in /sys/class/leds/*/trigger; do
+			[ -w "$t" ] && echo none > "$t" 2>/dev/null || true
+		done
+	fi
+	for q in /sys/bus/platform/drivers/leds-zx279133-sr/*/quiesce; do
+		[ -w "$q" ] && echo "$mode" > "$q" 2>/dev/null || true
+	done
+}
+
+# Called once the flash may already be half written. Rebooting now could
+# leave an old kernel with a new rootfs, or no kernel at all, so stay up,
+# say so on the console and in the log, and leave a shell on the serial
+# console with the tools and the kernel image still in RAM.
+zte_g100_hold() {
+	local stage="$1"
+	shift
+	local msg="$*"
+
+	v "G100: $msg"
+	v "G100: the flash may be half written; NOT rebooting. Do not power off."
+	case "$stage" in
+	ubi)
+		# The kernel partition still holds the old, intact kernel; only the
+		# UBI rootfs is bad. Rewriting the kernel would not help.
+		v "G100: the old kernel is untouched; the UBI rootfs must be rewritten."
+		v "G100: image kept at $ZTE_G100_IMG (rootfs $ZTE_G100_RSZ bytes). From the serial console:"
+		v "G100:   ubirmvol /dev/$ZTE_G100_UBIDEV -N rootfs_data; ubirmvol /dev/$ZTE_G100_UBIDEV -N rootfs"
+		v "G100:   ubimkvol /dev/$ZTE_G100_UBIDEV -N rootfs -s $ZTE_G100_RSZ && ubimkvol /dev/$ZTE_G100_UBIDEV -N rootfs_data -m"
+		v "G100:   ${ZTE_G100_CMD:-cat} < $ZTE_G100_IMG | tar xOf - $ZTE_G100_BOARD_DIR/root | ubiupdatevol /dev/<rootfs volume> -s $ZTE_G100_RSZ -"
+		v "G100:   then write the kernel: flash_erase /dev/mtd$ZTE_G100_KMTD 0 0 && nandwrite -p /dev/mtd$ZTE_G100_KMTD $ZTE_G100_KTMP"
+		;;
+	*)
+		v "G100: kernel image kept at $ZTE_G100_KTMP. From the serial console retry with:"
+		v "G100:   flash_erase /dev/mtd$ZTE_G100_KMTD 0 0 && nandwrite -p /dev/mtd$ZTE_G100_KMTD $ZTE_G100_KTMP"
+		;;
+	esac
+	echo "G100 sysupgrade: $msg; flash may be half written, not rebooting" > /dev/kmsg 2>/dev/null
+	sync
+
+	zte_g100_leds_quiesce 0
+	[ -w /sys/class/leds/red:alarm/brightness ] &&
+		echo 1 > /sys/class/leds/red:alarm/brightness 2>/dev/null
+	[ -w /sys/class/leds/green:status/brightness ] &&
+		echo 0 > /sys/class/leds/green:status/brightness 2>/dev/null
+
+	while :; do
+		if [ -c /dev/console ]; then
+			/bin/busybox ash < /dev/console > /dev/console 2>&1
+		fi
+		sleep 10
+	done
+}
+
+# Erase the raw kernel partition, write the FIT (bad-block aware) and
+# compare the read-back SHA-256 with the image.
+zte_g100_write_kernel() {
+	local kdev="/dev/mtd$ZTE_G100_KMTD" ksz="$1" ksha="$2" rsha
+
+	v "G100: erasing $kdev..."
+	flash_erase "$kdev" 0 0 || {
+		v "G100: flash_erase $kdev failed"
+		return 1
+	}
+
+	v "G100: writing FIT kernel ($ksz bytes) to $kdev..."
+	nandwrite -p "$kdev" "$ZTE_G100_KTMP" || {
+		v "G100: nandwrite $kdev failed"
+		return 1
+	}
+	sync
+
+	rsha="$(nanddump -q --bb=skipbad "$kdev" 2>/dev/null | head -c "$ksz" | sha256sum | cut -d' ' -f1)"
+	if [ "$rsha" != "$ksha" ]; then
+		v "G100: kernel read-back SHA-256 mismatch (got ${rsha:-none}, want $ksha)"
+		return 1
+	fi
+
+	return 0
+}
+
+zte_g100_do_upgrade() {
+	local img="$1"
+	local cmd ftype ksz ksha rsz rsha vsha ubidev rootvol
+	local ebsz bad try
+
+	# 1. Checks only; any failure here leaves the flash untouched and the
+	#    normal reboot brings back the running system.
+	zte_g100_check_layout || {
+		v "G100: unexpected flash layout; flash untouched"
+		return 1
+	}
+
+	cmd="$(identify_if_gzip "$img")cat"
+	ftype="$(identify "$img" "$cmd" "")"
+	case "$ftype" in
+	fit|ubi|ubifs|squashfs)
+		v "G100: refusing a bare $ftype image; flash untouched"
+		return 1
+		;;
+	esac
+
+	nand_verify_tar_file "$img" "$cmd" || {
+		v "G100: sysupgrade tar is damaged; flash untouched"
+		return 1
+	}
+
+	if ! ($cmd < "$img" | tar tf - 2>/dev/null) | grep -qx "$ZTE_G100_BOARD_DIR/"; then
+		v "G100: no $ZTE_G100_BOARD_DIR/ in the image; flash untouched"
+		return 1
+	fi
+
+	rsz="$( ($cmd < "$img" | tar xOf - "$ZTE_G100_BOARD_DIR/root" | wc -c) 2>/dev/null )"
+	case "$rsz" in
+	""|*[!0-9]*) rsz=0 ;;
+	esac
+	if [ "$rsz" -le 0 ] || \
+	   [ "$(identify_tar "$img" "$cmd" "$ZTE_G100_BOARD_DIR/root")" != "squashfs" ]; then
+		v "G100: root in the image is not squashfs; flash untouched"
+		return 1
+	fi
+	rsha="$($cmd < "$img" | tar xOf - "$ZTE_G100_BOARD_DIR/root" | sha256sum | cut -d' ' -f1)"
+
+	rm -f "$ZTE_G100_KTMP"
+	if ! $cmd < "$img" | tar xOf - "$ZTE_G100_BOARD_DIR/kernel" > "$ZTE_G100_KTMP" || \
+	   [ ! -s "$ZTE_G100_KTMP" ]; then
+		rm -f "$ZTE_G100_KTMP"
+		v "G100: cannot extract the kernel; flash untouched"
+		return 1
+	fi
+	if [ "$(identify "$ZTE_G100_KTMP" cat "")" != "fit" ]; then
+		rm -f "$ZTE_G100_KTMP"
+		v "G100: kernel in the image is not a FIT; flash untouched"
+		return 1
+	fi
+	ksz="$(wc -c < "$ZTE_G100_KTMP")"
+	if [ "$ksz" -le 0 ] || [ "$ksz" -gt "$ZTE_G100_KERNEL_MAX" ]; then
+		rm -f "$ZTE_G100_KTMP"
+		v "G100: kernel size $ksz exceeds the U-Boot read window; flash untouched"
+		return 1
+	fi
+	ksha="$(sha256sum "$ZTE_G100_KTMP" | cut -d' ' -f1)"
+
+	ebsz="$(cat "/sys/class/mtd/mtd$ZTE_G100_KMTD/erasesize" 2>/dev/null)"
+	bad="$(cat "/sys/class/mtd/mtd$ZTE_G100_KMTD/bad_blocks" 2>/dev/null)"
+	case "$ebsz" in ""|*[!0-9]*) ebsz=$((0x40000)) ;; esac
+	case "$bad" in ""|*[!0-9]*) bad=0 ;; esac
+	if [ "$ksz" -gt $((0x1000000 - bad * ebsz)) ]; then
+		rm -f "$ZTE_G100_KTMP"
+		v "G100: kernel ($ksz bytes) does not fit the good blocks of mtd$ZTE_G100_KMTD ($bad bad); flash untouched"
+		return 1
+	fi
+
+	# 2. UBI first (rootfs + fresh rootfs_data); the raw kernel partition is
+	#    not touched by nand.sh because CI_KERNPART=none.
+	CI_KERNPART="none"
+	CI_UBIPART="ubi"
+	CI_ROOTPART="rootfs"
+	ZTE_G100_IMG="$img"
+	ZTE_G100_CMD="$cmd"
+	ZTE_G100_RSZ="$rsz"
+
+	# Quiesce shared-SPIFC panel LED updates before any SPI-NAND erase/write
+	# so indicate_upgrade cannot toggle PINMUX[3] mid-transaction.
+	zte_g100_leds_quiesce 1
+
+	# Drop rootfs_data before rootfs is touched: nand_upgrade_prepare_ubi
+	# removes rootfs first and ignores a failure to remove rootfs_data,
+	# which would leave the old kernel with no rootfs. If it cannot go,
+	# give up while the running system is still intact (the next boot
+	# recreates an empty rootfs_data).
+	ubidev="$(nand_find_ubi "$CI_UBIPART")"
+	ZTE_G100_UBIDEV="${ubidev:-ubi0}"
+	if [ -n "$ubidev" ] && [ -n "$(nand_find_volume "$ubidev" rootfs_data)" ]; then
+		try=1
+		until ubirmvol "/dev/$ubidev" -N rootfs_data >/dev/null 2>&1; do
+			if [ "$try" -ge 3 ]; then
+				zte_g100_leds_quiesce 0
+				rm -f "$ZTE_G100_KTMP"
+				v "G100: cannot remove rootfs_data (busy); rootfs and kernel untouched"
+				return 1
+			fi
+			try=$((try + 1))
+			sleep 1
+		done
+	fi
+
+	try=1
+	while :; do
+		v "G100: writing rootfs to UBI, try $try/3 (kernel partition untouched)..."
+		vsha=""
+		rootvol=""
+		if nand_do_flash_file "$img" "$cmd"; then
+			ubidev="$(nand_find_ubi "$CI_UBIPART")"
+			ZTE_G100_UBIDEV="${ubidev:-ubi0}"
+			rootvol="$(nand_find_volume "$ubidev" "$CI_ROOTPART")"
+			[ -n "$rootvol" ] && [ -c "/dev/$rootvol" ] &&
+				vsha="$(head -c "$rsz" "/dev/$rootvol" | sha256sum | cut -d' ' -f1)"
+		fi
+		[ -n "$vsha" ] && [ "$vsha" = "$rsha" ] && break
+		v "G100: UBI rootfs write or read-back failed (${rootvol:-no volume})"
+		[ "$try" -ge 3 ] &&
+			zte_g100_hold ubi "writing the UBI rootfs failed $try times"
+		try=$((try + 1))
+	done
+
+	# Keep the configuration in the new rootfs_data, as nand_do_upgrade does.
+	if [ -f /tmp/sysupgrade.tgz ]; then
+		nand_do_restore_config ||
+			v "G100: warning: could not save the configuration; booting with defaults"
+	fi
+	sync
+
+	# 3. Kernel last, with read-back; retry before giving up.
+	try=1
+	until zte_g100_write_kernel "$ksz" "$ksha"; do
+		[ "$try" -ge 3 ] && zte_g100_hold kernel "writing the kernel failed $try times"
+		try=$((try + 1))
+		v "G100: retrying the kernel write ($try/3)..."
+	done
+
+	rm -f "$ZTE_G100_KTMP"
+
+	v "G100: sysupgrade done, kernel sha256 $ksha verified"
+	sync
+	umount -a
+	reboot -f
+	sleep 5
+	echo b 2>/dev/null > /proc/sysrq-trigger
+}
+
+zte_pure_ubi_check_image() {
+	local img="$1"
+	local ubi cmd board_dir kmagic ksz rtype rsz part_sz
+
+	if zte_is_sr1010_vendor_pkg "$img"; then
+		v "refusing legacy 0x99999999 vendor image on pure-UBI layout"
+		return 1
+	fi
+
+	if zte_tar_root_is_ubi "$img"; then
+		v "refusing raw UBI# rootfs tar on pure-UBI layout"
+		return 1
+	fi
+
+	ubi="$(find_mtd_index ubi)"
+	if [ -z "$ubi" ] || ! zte_mtd_is_writeable "$ubi"; then
+		v "flash upgrade disabled: ubi MTD partition missing or read-only"
+		return 1
+	fi
+
+	CI_KERNPART="kernel"
+	CI_UBIPART="ubi"
+	CI_ROOTPART="rootfs"
+	nand_do_platform_check "$(zte_board_name)" "$img" || return 1
+
+	cmd="$(identify_if_gzip "$img")cat"
+	nand_verify_tar_file "$img" "$cmd" || {
+		v "pure-UBI layout requires a valid sysupgrade tar archive (raw FIT/initramfs refused)"
+		return 1
+	}
+
+	board_dir="$($cmd < "$img" | tar tf - 2>/dev/null | grep -m 1 '^sysupgrade-.*/$')"
+	board_dir="${board_dir%/}"
+	if [ -z "$board_dir" ]; then
+		v "sysupgrade tar is missing sysupgrade-<board>/ directory"
+		return 1
+	fi
+
+	kmagic="$($cmd < "$img" | tar xOf - "$board_dir/kernel" 2>/dev/null | dd bs=4 count=1 2>/dev/null | hexdump -v -n 4 -e '1/1 "%02x"')"
+	if [ "$kmagic" != "d00dfeed" ]; then
+		v "invalid FIT magic in $board_dir/kernel (${kmagic:-missing})"
+		return 1
+	fi
+
+	ksz="$( ($cmd < "$img" | tar xOf - "$board_dir/kernel" | wc -c) 2>/dev/null )"
+	[ -n "$ksz" ] && [ "$((ksz))" -ge 4096 ] || {
+		v "missing or truncated $board_dir/kernel"
+		return 1
+	}
+
+	rtype="$(identify_tar "$img" "$cmd" "$board_dir/root")"
+	rsz="$( ($cmd < "$img" | tar xOf - "$board_dir/root" | wc -c) 2>/dev/null )"
+	if [ -z "$rsz" ] || [ "$((rsz))" -lt 4096 ] || \
+	   [ "$rtype" != "squashfs" -a "$rtype" != "ubifs" ]; then
+		v "sysupgrade tar is missing a valid rootfs image in $board_dir/root (type=${rtype:-none})"
+		return 1
+	fi
+
+	if [ -r "/sys/class/mtd/mtd${ubi}/size" ]; then
+		part_sz="$(cat "/sys/class/mtd/mtd${ubi}/size" 2>/dev/null)"
+		if [ -n "$part_sz" ] && [ "$((part_sz))" -gt 8388608 ] && \
+		   [ "$((ksz + rsz))" -gt "$((part_sz - 8388608))" ]; then
+			v "combined kernel+rootfs ($((ksz + rsz)) bytes) exceeds safe pure-UBI budget ($((part_sz - 8388608)) bytes)"
+			return 1
+		fi
+	fi
+
+	return 0
+}
+
 platform_check_image() {
 	local k1 k ubi rfs rdata
 	case "$(zte_board_name)" in
 		zte,zx279133-sr1010)
 			zte-fwslot check "$1"
+			;;
+		zte,zx279133-sr7420)
+			zte-fwslot check "$1" || return 1
+			if ! zte-fwslot slot >/dev/null 2>&1; then
+				v "warning: the running firmware slot cannot be determined; sysupgrade will assume slot 1 when flashing"
+			fi
 			;;
 		zte,zx279133-sr1010-max)
 			zte_sr1010_max_check_image "$1"
@@ -1101,6 +1578,11 @@ platform_check_image() {
 				fi
 			elif [ -n "$(find_mtd_index kernel)" ] && [ -n "$ubi" ]; then
 				k="$(find_mtd_index kernel)"
+				if [ -n "$(zte_g100_layout_kind "$k" "$ubi")" ]; then
+					# 74: broken, not even -F may flash it (would brick).
+					zte_g100_check_image "$1" || return 74
+					return 0
+				fi
 				if ! zte_mtd_is_writeable "$k" || ! zte_mtd_is_writeable "$ubi"; then
 					v "flash upgrade disabled: target MTD partition is read-only"
 					return 1
@@ -1120,10 +1602,13 @@ platform_check_image() {
 					return 1
 				fi
 				zte_dual_ubi_check_image "$1"
+			elif [ -n "$ubi" ] && [ -n "$(zte_find_ubi "$ubi")" ] && \
+			     [ -n "$(zte_find_ubi_vol "$(zte_find_ubi "$ubi")" kernel)" ]; then
+				zte_pure_ubi_check_image "$1"
 			elif command -v zte-fwslot >/dev/null 2>&1; then
 				zte-fwslot check "$1"
 			else
-				v "unsupported ZTE board layout (no kernel1, kernel+ubi, kernel+rootfs+rootfs_data, or zte-fwslot)"
+				v "unsupported ZTE board layout (no kernel1, kernel+ubi, kernel+rootfs+rootfs_data, unified ubi, or zte-fwslot)"
 				return 1
 			fi
 			;;
@@ -1139,6 +1624,32 @@ platform_do_upgrade() {
 				return 1
 			}
 			zte_plugin_reset_overlay
+			;;
+		zte,zx279133-sr7420)
+			# One vendor-format file, consumed by both the vendor
+			# fw_flashing (from slot A) and sysupgrade (here).  The
+			# running slot is rewritten in place; zte-fwslot erases
+			# the version header block first, so a failure or power
+			# cut leaves slot B invalid and cspboot boots A.
+			zte-fwslot check "$1" || {
+				v "SR7420 image verification failed; flash untouched"
+				return 1
+			}
+			v "Flashing the SR7420 running firmware slot..."
+			if zte-fwslot slot >/dev/null 2>&1; then
+				zte-fwslot flash-current "$1" || {
+					v "SR7420 slot write failed; if the write had started, the slot header was invalidated and the other firmware slot boots instead"
+					return 1
+				}
+			else
+				v "Running slot unknown; assuming slot 1 (B), the slot our firmware is installed in"
+				zte-fwslot -s 1 flash-current "$1" || {
+					v "SR7420 slot write failed; if the write had started, the slot header was invalidated and the other firmware slot boots instead"
+					return 1
+				}
+			fi
+			v "The new image is on trial: the preinit guard falls back to the other slot on the next reset unless the boot is confirmed after the system is up."
+			sync
 			;;
 		zte,zx279133-sr1010-max)
 			zte_sr1010_max_do_upgrade "$1"
@@ -1170,6 +1681,12 @@ platform_do_upgrade() {
 				fi
 			elif [ -n "$(find_mtd_index kernel)" ] && [ -n "$ubi" ]; then
 				k="$(find_mtd_index kernel)"
+				if [ -n "$(zte_g100_layout_kind "$k" "$ubi")" ]; then
+					# Returns only if the flash was not touched; reboots itself
+					# on success and never reboots a half-written flash.
+					zte_g100_do_upgrade "$1"
+					return
+				fi
 				if ! zte_mtd_is_writeable "$k" || ! zte_mtd_is_writeable "$ubi"; then
 					v "flash upgrade disabled: target MTD partition is read-only"
 					return 1
@@ -1195,6 +1712,16 @@ platform_do_upgrade() {
 					v "ZTE dual-UBI firmware flash failed"
 					return 1
 				}
+			elif [ -n "$ubi" ] && [ -n "$(zte_find_ubi "$ubi")" ] && \
+			     [ -n "$(zte_find_ubi_vol "$(zte_find_ubi "$ubi")" kernel)" ]; then
+				if ! zte_mtd_is_writeable "$ubi"; then
+					v "flash upgrade disabled: ubi (mtd${ubi}) is read-only"
+					return 1
+				fi
+				CI_KERNPART="kernel"
+				CI_UBIPART="ubi"
+				CI_ROOTPART="rootfs"
+				nand_do_upgrade "$1"
 			elif command -v zte-fwslot >/dev/null 2>&1; then
 				zte-fwslot flash "$1" || {
 					v "firmware flash failed; the running slot is unchanged"

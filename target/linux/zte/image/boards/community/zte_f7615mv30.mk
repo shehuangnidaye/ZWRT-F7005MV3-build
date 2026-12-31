@@ -4,8 +4,8 @@
 # verified on real hardware 2026-12-14).
 #
 # - ZX279133 (133s, dual Cortex-A53), 512 MiB DDR, cmdline patch=9ff70000
-#   (EL3 secmon carveout) + 32 MiB PON SE-DDR @0x91000000 + 32 MiB Wi-Fi
-#   WOE @0x93000000 (all three reserved in the DTS).
+#   (EL3 secmon carveout) + 32 MiB Wi-Fi WOE @0x93000000 (both reserved
+#   in the DTS).
 # - 256 MiB SPI-NAND on &spifc. Stock layout has 23 MiB factory/calibration
 #   partitions (u-boot/others/parameter tags/wlan/usercfg/middle, all RO),
 #   then kernel1/kernel2/osgi1/osgi2/plugin_data + JFFS2 rootfs views.
@@ -55,8 +55,11 @@ define Device/zte_f7615mv30
   DEVICE_PACKAGES += \
     kmod-mt7915e \
     kmod-mt7916-firmware \
+    kmod-zte-nnp-wed \
+    zte-nnp-wed-diag \
     wpad-openssl \
-    zte-wlan-caldata
+    zte-wlan-caldata \
+    $(ZTE_WIFI_MESH_PACKAGES)
   # sysupgrade board_name whitelist: ZWRT's DTS compatible first entry is
   # zte,f7615mv30. Do NOT add zte,133 / zte,zx279133 (SoC-wide strings would
   # let any ZX279133 board flash this image) or zte,f7615v3 (UV3b-only legacy).

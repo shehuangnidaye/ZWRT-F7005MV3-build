@@ -145,14 +145,17 @@ has_pon_hardware() {
 }
 
 # Unified PON optical master switch (pon.main.enabled).
-# Default OFF: missing, empty, or 0 values keep optical TX dark across reboots.
+# Default ON: missing or empty values enable PON; explicit 0/off/false/no/disabled
+# keeps optical TX dark across reboots.
 pon_master_enabled() {
 	local enabled=""
 
 	enabled="$(uci -q get pon.main.enabled 2>/dev/null || true)"
 	case "$enabled" in
-		1|true|yes|on|enabled) return 0 ;;
-		*) return 1 ;;
+		0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]|[Dd][Ii][Ss][Aa][Bb][Ll][Ee][Dd])
+			return 1 ;;
+		*)
+			return 0 ;;
 	esac
 }
 
@@ -349,7 +352,7 @@ has_symmetric_10g_optics() {
 	if [ -r "$CALIB_STATE" ]; then
 		chip="$(sed -n 's/^calib_chip=//p' "$CALIB_STATE" 2>/dev/null | tr -d ' \t\r' | head -n 1)"
 		case "$chip" in
-			GN28L98*|HN28L99*|UX3362*) return 0 ;;
+			GN28L96*|GN28L98*|HN28L99*|UX3362*) return 0 ;;
 		esac
 	fi
 	return 1
@@ -457,10 +460,38 @@ clamp_supported_pon_mode() {
 	printf '%s' "${supported%% *}"
 }
 
+default_pon_mode() {
+	if has_dual_bob_optics; then
+		clamp_supported_pon_mode "gpon"
+	else
+		clamp_supported_pon_mode "xgpon"
+	fi
+}
+
+configured_pon_mode() {
+	local raw_mode=""
+	raw_mode="$(uci -q get pon.main.mode 2>/dev/null || true)"
+	if [ -n "$raw_mode" ]; then
+		printf '%s' "$raw_mode"
+	else
+		default_pon_mode
+	fi
+}
+
 sanitize_pon_uci_mode() {
 	local raw_mode="" want_mode=""
-	raw_mode="$(uci -q get pon.main.mode || true)"
-	[ -n "$raw_mode" ] || return 0
+	raw_mode="$(uci -q get pon.main.mode 2>/dev/null || true)"
+	if [ -z "$raw_mode" ]; then
+		want_mode="$(default_pon_mode)"
+		if [ -f /etc/config/pon ]; then
+			uci -q get pon.main >/dev/null 2>&1 || uci -q set pon.main='pon' 2>/dev/null || true
+			if uci -q set "pon.main.mode=$want_mode" 2>/dev/null; then
+				uci -q commit pon 2>/dev/null || true
+			fi
+		fi
+		logger -t zte-pond -p daemon.info "Initialized default PON mode to '$want_mode'" 2>/dev/null || true
+		return 0
+	fi
 	if is_pon_mode_supported "$raw_mode"; then
 		return 0
 	fi
@@ -496,10 +527,18 @@ driver_pon_initialized() {
 }
 
 sync_npu_pon_initial_mode() {
-	local mod_file="/etc/modules.d/32-zte-npu-pon"
-	local en="${1:-}" cur_mode mode_id want_line cur_line mode_arg=""
+	local mod_file="" mod_name=""
+	local en="${1:-}" cur_mode mode_id want_line cur_line base_line="" tok="" mode_arg=""
 
-	[ -f "$mod_file" ] || return 0
+	if [ -f /etc/modules.d/30-nnp ]; then
+		mod_file="/etc/modules.d/30-nnp"
+		mod_name="nnp"
+	elif [ -f /etc/modules.d/32-zte-npu-pon ]; then
+		mod_file="/etc/modules.d/32-zte-npu-pon"
+		mod_name="npu-pon"
+	else
+		return 0
+	fi
 	if [ -z "$en" ]; then
 		if pon_master_enabled; then
 			en="1"
@@ -508,23 +547,30 @@ sync_npu_pon_initial_mode() {
 		fi
 	fi
 	cur_line="$(head -n 1 "$mod_file" 2>/dev/null || true)"
+	for tok in $cur_line; do
+		case "$tok" in
+			initial_mode=*|disable_tx=*) ;;
+			*) base_line="${base_line:+$base_line }$tok" ;;
+		esac
+	done
+	[ -n "$base_line" ] || base_line="$mod_name"
 	if [ "$en" != "1" ]; then
 		mode_arg="$(printf '%s\n' "$cur_line" | sed -n 's/.*[[:space:]]\(initial_mode=[0-9][0-9]*\).*/\1/p')"
-		want_line="npu-pon${mode_arg:+ $mode_arg} disable_tx=1"
+		want_line="${base_line}${mode_arg:+ $mode_arg} disable_tx=1"
 	elif has_dual_bob_optics; then
-		# On dual-BoB boards, 32-zte-npu-pon loads in kmodloader before 59-i2c-gpio
-		# and before MTD BoB calibration; always keep early module probe at default
-		# xgpon and let S45zte-pond switch modes safely after userspace bring-up.
-		want_line="npu-pon disable_tx=0"
+		# On dual-BoB boards, 30-nnp / 32-zte-npu-pon loads in kmodloader before
+		# 59-i2c-gpio and before MTD BoB calibration; always keep early module
+		# probe at default xgpon and let S45zte-pond switch modes safely.
+		want_line="${base_line} disable_tx=0"
 	else
-		cur_mode="$(clamp_supported_pon_mode "$(uci -q get pon.main.mode || echo xgpon)")"
+		cur_mode="$(clamp_supported_pon_mode "$(configured_pon_mode)")"
 		mode_id="$(pon_mode_to_id "$cur_mode")"
 		if [ "$mode_id" = "7" ]; then
-			want_line="npu-pon disable_tx=0"
+			want_line="${base_line} disable_tx=0"
 		elif driver_pon_mode_ready "$mode_id"; then
-			want_line="npu-pon initial_mode=$mode_id disable_tx=0"
+			want_line="${base_line} initial_mode=$mode_id disable_tx=0"
 		else
-			want_line="npu-pon disable_tx=0"
+			want_line="${base_line} disable_tx=0"
 		fi
 	fi
 	if [ "$cur_line" != "$want_line" ]; then
@@ -538,12 +584,30 @@ prepare_pon_mode_switch() {
 	local pon_dev="$1" want_id drv_id
 
 	[ -n "$pon_dev" ] && [ -d "/sys/class/net/$pon_dev" ] || return 0
-	want_id="$(pon_mode_to_id "$(clamp_supported_pon_mode "$(uci -q get pon.main.mode || echo xgpon)")")"
+	want_id="$(pon_mode_to_id "$(clamp_supported_pon_mode "$(configured_pon_mode)")")"
 	drv_id="$(driver_pon_mode_id || true)"
 	if [ -n "$drv_id" ] && [ "$drv_id" != "$want_id" ]; then
 		snapshot_pon_subdevs_up "$pon_dev"
 		ip link set dev "$pon_dev" down >/dev/null 2>&1 || true
 	fi
+}
+
+# Report the disabled setting only when this boot has no successful record.
+# A module may retain its calibration across power cycles.
+warn_bosa_calibration_disabled() {
+	local auto_cal
+	auto_cal="$(uci -q get pon.main.auto_calibrate 2>/dev/null)" || return 0
+	case "$auto_cal" in
+		0|[Ff][Aa][Ll][Ss][Ee]|[Nn][Oo]|[Oo][Ff][Ff]|[Dd][Ii][Ss][Aa][Bb][Ll][Ee][Dd]) ;;
+		*) return 0 ;;
+	esac
+	grep -Eq '^calib_status=(applied|already_calibrated)[[:space:]]*$' "$CALIB_STATE" 2>/dev/null && return 0
+
+	# /var/run is volatile. Concurrent starts share one warning per boot.
+	mkdir "$CALIB_STATE.warned" 2>/dev/null || return 0
+	logger -t zte-pond -p daemon.warn \
+		"BOSA auto-calibration is disabled by pon.main.auto_calibrate. No calibration recorded this boot. Some modules may fail to register after power loss." \
+		2>/dev/null || rmdir "$CALIB_STATE.warned" 2>/dev/null || true
 }
 
 calib_was_newly_applied() {
@@ -580,7 +644,7 @@ ensure_bosa_calibration() {
 	fi
 
 	if grep -q '^calib_format=bin$' "$CALIB_STATE" 2>/dev/null; then
-		cur_mode="$(uci -q get pon.main.mode || echo xgpon)"
+		cur_mode="$(configured_pon_mode)"
 		if has_dual_bob_optics; then
 			case "$cur_mode" in
 				epon|epon-1g|1gepon|10gepon|10gepon_asym|10gepon-asym|10gepon_sym|10gepon-sym|epon-10g|xepon|0|1|4)
@@ -603,6 +667,17 @@ ensure_bosa_calibration() {
 	fi
 }
 
+# stop takes the service out of procd together with its reload trigger.
+# Register it again without an instance, so that a later change of
+# /etc/config/pon (uci and reload_config) still starts it. Not with the init
+# script disabled or on a board without PON hardware.
+register_without_instance() {
+	enabled || return 0
+	has_pon_hardware || return 0
+	procd_open_service "$(basename "${basescript:-$initscript}")" "$initscript"
+	procd_close_service
+}
+
 orchestrate_pon_bringup() {
 	local pon_dev="$1" is_reload="${2:-0}" drv_id="" want_id=""
 
@@ -614,6 +689,7 @@ orchestrate_pon_bringup() {
 				ensure_bosa_calibration
 				if [ "$is_reload" = "1" ]; then
 					stop
+					register_without_instance
 					[ -d "/sys/class/net/$pon_dev" ] && ip link set dev "$pon_dev" down >/dev/null 2>&1 || true
 				else
 					logger -t zte-pond "deferred PON TX: valid PON SN not configured yet"
@@ -633,7 +709,7 @@ orchestrate_pon_bringup() {
 		sanitize_pon_uci_mode
 		prepare_pon_mode_switch "$pon_dev"
 		if [ -x /usr/sbin/zte-ponctl ] && { [ ! -s "$CALIB_STATE" ] || \
-		   [ "$(driver_pon_mode_id || true)" != "$(pon_mode_to_id "$(uci -q get pon.main.mode || echo xgpon)")" ]; }; then
+		   [ "$(driver_pon_mode_id || true)" != "$(pon_mode_to_id "$(configured_pon_mode)")" ]; }; then
 			/usr/sbin/zte-ponctl stop >/dev/null 2>&1 || true
 		fi
 		ensure_bosa_calibration
@@ -659,7 +735,7 @@ orchestrate_pon_bringup() {
 		local was_uninit=0
 		driver_pon_initialized || was_uninit=1
 		drv_id="$(driver_pon_mode_id || true)"
-		want_id="$(pon_mode_to_id "$(uci -q get pon.main.mode || echo xgpon)")"
+		want_id="$(pon_mode_to_id "$(configured_pon_mode)")"
 		if [ "$was_uninit" = "1" ] || { [ -n "$drv_id" ] && [ "$drv_id" != "$want_id" ]; }; then
 			[ "$was_uninit" = "0" ] && prepare_pon_mode_switch "$pon_dev"
 			if [ -x /usr/sbin/zte-ponctl ]; then
@@ -677,6 +753,14 @@ orchestrate_pon_bringup() {
 	return 0
 }
 
+# Management VLAN host, interface, zone and bridge filter made by zte-pond;
+# only sections tagged zte_pon_mgmt are removed
+pon_mgmt_down() {
+	[ -x /usr/libexec/zte-pon-mgmt ] || return 0
+	/usr/libexec/zte-pon-mgmt down >/dev/null 2>&1
+	return 0
+}
+
 start_service() {
 	local pon_dev
 
@@ -687,13 +771,18 @@ start_service() {
 
 	# Check unified master switch BEFORE probing npu-pon or starting daemon
 	if ! pon_master_enabled; then
+		pon_mgmt_down
 		sync_npu_pon_initial_mode 0
 		pon_optical_quiesce "$(find_pon_netdev 2>/dev/null || echo pon)"
 		return 0
 	fi
 
 	if [ ! -c /dev/zte-pon ]; then
-		modprobe npu-pon disable_tx=0 >/dev/null 2>&1 || true
+		if [ -f /etc/modules.d/30-nnp ]; then
+			modprobe nnp disable_tx=0 >/dev/null 2>&1 || true
+		else
+			modprobe npu-pon disable_tx=0 >/dev/null 2>&1 || true
+		fi
 	fi
 
 	pon_dev="$(find_pon_netdev 2>/dev/null || echo pon)"
@@ -702,7 +791,13 @@ start_service() {
 
 	sync_npu_pon_initial_mode 1
 
+	# Bridge filter of a management VLAN host kept from before the reboot
+	[ -x /usr/libexec/zte-pon-mgmt ] && /usr/libexec/zte-pon-mgmt restore >/dev/null 2>&1
+
 	mkdir -p /var/run
+	if [ -x /usr/sbin/zte-pon-calibrate ]; then
+		warn_bosa_calibration_disabled
+	fi
 	procd_open_instance
 	procd_set_param command "$PROG" -c /etc/config/pon -d /dev/zte-pon -s /var/run/zte-pond.sock
 	procd_set_param respawn 3600 2 5
@@ -721,6 +816,11 @@ stop_service() {
 	fi
 }
 
+# PON switched off (also by zte-pon-mgr, which calls stop)
+service_stopped() {
+	pon_master_enabled || register_without_instance
+}
+
 reload_service() {
 	local pon_dev
 
@@ -729,6 +829,7 @@ reload_service() {
 	pon_dev="$(find_pon_netdev 2>/dev/null || echo pon)"
 	if ! pon_master_enabled; then
 		stop
+		pon_mgmt_down
 		sync_npu_pon_initial_mode 0
 		pon_optical_quiesce "$pon_dev"
 		return 0

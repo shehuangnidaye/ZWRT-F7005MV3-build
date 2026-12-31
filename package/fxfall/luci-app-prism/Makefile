@@ -2,7 +2,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=luci-app-prism
 PKG_VERSION:=2.0.0
-PKG_RELEASE:=16
+PKG_RELEASE:=28
 PKG_LICENSE:=MIT
 
 PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(PKG_VERSION)
@@ -14,7 +14,7 @@ define Package/luci-app-prism
   CATEGORY:=LuCI
   SUBMENU:=3. Applications
   TITLE:=LuCI Smart Policy Routing & NPU Bridge (Prism)
-  DEPENDS:=+luci-base +rpcd +ucode +ucode-mod-fs +TARGET_zte:kmod-npu-tun +!TARGET_zte:kmod-tun +kmod-nft-core +kmod-nft-tproxy +kmod-nft-socket +nftables-json +ip-full +ca-bundle +uclient-fetch
+  DEPENDS:=+luci-base +kmod-tun +TARGET_zte:kmod-nnp +kmod-nft-tproxy +kmod-nft-socket +nftables-json +ip-full +ca-bundle +uclient-fetch
   DEFAULT:=n
 endef
 
@@ -22,7 +22,7 @@ define Package/luci-app-prism/description
   LuCI 25.12 native dual-core (Mihomo + sing-box) policy routing and hardware-offload
   bridge controller with profile management, ucode JSON/YAML synthesis, customizable
   slim geodata & regional CIDR direct sets, LAN/WAN IPv4/IPv6 blacklist & whitelist
-  access control, reserved-RAM state persistence, and NPU direct-TUN & SEC telemetry.
+  access control, and NPU direct-TUN & SEC telemetry.
 endef
 
 define Package/luci-app-prism/conffiles
@@ -37,7 +37,7 @@ define Build/Prepare
 endef
 
 define Build/Compile
-	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) $(TARGET_LDFLAGS) -Wall -Wextra -O2 \
+	$(TARGET_CC) $(TARGET_CFLAGS) $(TARGET_CPPFLAGS) $(TARGET_LDFLAGS) -std=c11 -Wall -Wextra -Werror -O2 \
 		-o $(PKG_BUILD_DIR)/prism-mem $(PKG_BUILD_DIR)/prism-mem.c
 endef
 

@@ -1,4 +1,4 @@
-name: Build ZWRT F7005MV3 (next / NPU + Prism r16 + zxsec.2)
+name: Build ZWRT F7005MV3 (7.3.10 / Prism r28 + zxsec.2 / nnp)
 
 on:
   workflow_dispatch:
@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 360
     steps:
-      - name: Checkout (fork master = upstream next)
+      - name: Checkout
         uses: actions/checkout@v4
 
       - name: Free disk space
@@ -33,28 +33,24 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
 
-      - name: Generate .config (F7005MV3 + Prism r16 + NPU/SEC)
+      - name: Generate .config (F7005MV3 + Prism r28 + nnp/NPU/SEC)
         run: |
           cat > .config <<'EOF'
           CONFIG_TARGET_zte=y
           CONFIG_TARGET_zte_zx279133=y
           CONFIG_TARGET_zte_zx279133_DEVICE_zte_f7005mv3=y
           CONFIG_TARGET_INITRAMFS=y
-          # --- 内置 Prism r16 (双核心 Mihomo+sing-box, NPU direct-TUN) ---
+          # --- 内置 Prism 2.0.0-r28 (双核心 Mihomo+sing-box, v3.0 ZFP4, NPU direct-TUN) ---
           CONFIG_PACKAGE_luci-app-prism=y
-          # --- Prism 依赖的内核模块 (装包补不上, 必须编译) ---
-          CONFIG_PACKAGE_kmod-npu-tun=y
-          CONFIG_PACKAGE_kmod-nft-tproxy=y
-          CONFIG_PACKAGE_kmod-nft-socket=y
-          CONFIG_PACKAGE_kmod-nft-core=y
-          CONFIG_PACKAGE_nftables-json=y
-          # --- NPU / SEC 全家桶 (部分已在 target.mk DEFAULT_PACKAGES, 显式列出确保) ---
-          CONFIG_PACKAGE_kmod-zte-npu=y
-          CONFIG_PACKAGE_kmod-zte-fnoffload=y
-          CONFIG_PACKAGE_kmod-zte-npu-pon=y
-          CONFIG_PACKAGE_npu-qos=y
+          # --- nnp / NPU / SEC (r28 自动依赖 kmod-nnp + kmod-nft-tproxy/socket) ---
+          CONFIG_PACKAGE_kmod-nnp=y
+          CONFIG_PACKAGE_nnp-firmware=y
           CONFIG_PACKAGE_zx-sec-ctl=y
           CONFIG_PACKAGE_kmod-tls=y
+          CONFIG_PACKAGE_npu-qos=y
+          CONFIG_PACKAGE_kmod-nft-tproxy=y
+          CONFIG_PACKAGE_kmod-nft-socket=y
+          CONFIG_PACKAGE_nftables-json=y
           # --- 常用代理转发依赖 ---
           CONFIG_PACKAGE_ca-certificates=y
           CONFIG_PACKAGE_ip-full=y
@@ -63,25 +59,25 @@ jobs:
           EOF
           make defconfig
           echo "=== 确认关键包已进入 .config ==="
-          grep -E 'luci-app-prism|kmod-npu-tun|kmod-nft-tproxy|kmod-nft-socket|kmod-zte-npu|fnoffload|zx-sec' .config || true
+          grep -E 'luci-app-prism|kmod-nnp|nnp-firmware|kmod-nft-tproxy|kmod-nft-socket|zx-sec-ctl|kmod-tls' .config || true
 
       - name: Inject zxsec.2 core + preserve rules path
         run: |
           BASE=https://github.com/v62p7w24s9-pixel/sing-box-zte/releases/download/v1.14.8-zxsec.2
           mkdir -p files/etc/prism/core files/etc/uci-defaults
-          # 下载 .gz 核心并解压到 r16 默认路径
           curl -fL -o /tmp/sb.gz "$BASE/sing-box-linux-arm64-1.14.8-zxsec.2.gz"
           echo "158bba887469a95347dc6589e763a6e1224cf509a0d0204292cfbf5a91f91503  /tmp/sb.gz" | sha256sum -c -
           gunzip -c /tmp/sb.gz > files/etc/prism/core/sing-box
           echo "67059fd40a8f58091c056deffdd86b455886ab52bb0cec33d7992f95f8410dbe  files/etc/prism/core/sing-box" | sha256sum -c -
           chmod 755 files/etc/prism/core/sing-box
-          # 首次启动: 沿用 /etc/prism/profiles/ 下现有规则文件, 仅设核心类型/路径
+          # 首次启动: 沿用 /etc/prism/profiles/ 下现有规则文件, 仅设核心类型/路径与硬件卸载开关
           cat > files/etc/uci-defaults/99-prism-zxsec-core <<'EOF'
           #!/bin/sh
-          # 规则文件目录由 r16 的 keep.d 保留, 原样沿用, 不删不改内容
+          # 规则文件目录由 r28 的 keep.d 保留, 原样沿用, 不删不改内容
           uci set prism.config.core_type='singbox'
           uci set prism.config.singbox_core_path='/etc/prism/core/sing-box'
           uci set prism.config.npu_offload='1'
+          uci set prism.config.sec_offload='1'
           # 若 active_profile_singbox 未指向有效文件, 自动探测 profiles 下的 json
           SB_PROFILE="$(uci -q get prism.config.active_profile_singbox)"
           if [ -z "$SB_PROFILE" ] || [ ! -s "$SB_PROFILE" ]; then
@@ -118,7 +114,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ZWRT-F7005MV3-next-Prism-r16-zxsec2
+          name: ZWRT-F7005MV3-Prism-r28-zxsec2-7.3.10
           path: artifacts/*
           if-no-files-found: error
           retention-days: 30

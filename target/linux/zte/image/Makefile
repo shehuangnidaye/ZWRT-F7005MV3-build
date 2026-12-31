@@ -9,13 +9,19 @@ DTC_FLAGS := $(filter-out -Wno-graph_child_address,$(DTC_FLAGS))
 KERNEL_LOADADDR := 0x80200000
 KERNEL_ENTRY := 0x80200000
 
+ZTE_WIFI_MESH_PACKAGES := \
+	prplmesh \
+	prplmesh-helper
+
+DEVICE_VARS += ZTE_ONU_HEADER_LAYOUT
+
 define Build/sr1010-firmware
 	$(STAGING_DIR_HOST)/bin/python3 \
 		$(TOPDIR)/target/linux/zte/mkfw/sr1010-mkfw.py \
 		"$(IMAGE_KERNEL)" "$(IMAGE_ROOTFS)" "$@" \
 		--openssl "$(SR1010_OPENSSL)" \
-		--header "$(SR1010_FIRMWARE_DIR)/sr1010-header.bin" \
-		--uboot "$(SR1010_FIRMWARE_DIR)/sr1010-uboot.bin" \
+		--header "$(SR1010_HEADER_BIN)" \
+		--uboot "$(SR1010_UBOOT_BIN)" \
 		-v "$(VERSION_DIST) $(VERSION_NUMBER)" -p "ZXSLC SR1010"
 endef
 
@@ -25,8 +31,8 @@ define Build/sr1010-kernel-slot
 		--kernel-only --slot-size $(1) \
 		"$@" "$@.new" \
 		--openssl "$(SR1010_OPENSSL)" \
-		--header "$(SR1010_FIRMWARE_DIR)/sr1010-header.bin" \
-		--uboot "$(SR1010_FIRMWARE_DIR)/sr1010-uboot.bin" \
+		--header "$(SR1010_HEADER_BIN)" \
+		--uboot "$(SR1010_UBOOT_BIN)" \
 		-v "$(VERSION_DIST) $(VERSION_NUMBER)" -p "ZXSLC SR1010" && \
 	mv "$@.new" "$@"
 endef
@@ -37,6 +43,7 @@ define Build/zte-onu-firmware
 		"$@" "$@.new" \
 		--rootfs "$(IMAGE_ROOTFS)" \
 		$(if $(1),--slot-size $(1)) \
+		$(if $(filter dcmg150,$(ZTE_ONU_HEADER_LAYOUT)),--header-layout dcmg150) \
 		-v "$(VERSION_DIST) $(VERSION_NUMBER)" -p "$(DEVICE_MODEL)" && \
 	mv "$@.new" "$@"
 endef
@@ -45,7 +52,10 @@ define Build/zte-onu-kernel-slot
 	$(STAGING_DIR_HOST)/bin/python3 \
 		$(TOPDIR)/target/linux/zte/mkfw/zte-onu-mkfw.py \
 		"$@" "$@.new" \
-		$(if $(1),--slot-size $(1)) \
+		$(if $(word 1,$(1)),--slot-size $(word 1,$(1))) \
+		$(if $(word 2,$(1)),--slot-bounds $(word 2,$(1))) \
+		$(if $(word 3,$(1)),--extra-header-crc) \
+		$(if $(filter dcmg150,$(ZTE_ONU_HEADER_LAYOUT)),--header-layout dcmg150) \
 		-v "$(VERSION_DIST) $(VERSION_NUMBER)" -p "$(DEVICE_MODEL)" && \
 	mv "$@.new" "$@"
 endef
@@ -67,15 +77,16 @@ endef
 # such as Syzygy prod-single-104 on ZX279132 ONUs. Directly flashable in both
 # Syzygy Web Recovery (`/flash-combo`) and OpenWrt `sysupgrade`.
 define Build/ubinize-rootfs-tar
+	ln -f "$(IMAGE_ROOTFS)" "$@.rootfs.squashfs" 2>/dev/null || cp -f "$(IMAGE_ROOTFS)" "$@.rootfs.squashfs"
 	sh $(TOPDIR)/scripts/ubinize-image.sh \
-		--part rootfs="$(IMAGE_ROOTFS)" \
+		--part rootfs="$@.rootfs.squashfs" \
 		"$@.rootfs.ubi" \
 		-p $(BLOCKSIZE:%k=%KiB) -m $(PAGESIZE) \
 		$(if $(SUBPAGESIZE),-s $(SUBPAGESIZE)) \
 		$(if $(VID_HDR_OFFSET),-O $(VID_HDR_OFFSET)) \
 		$(UBINIZE_OPTS)
 	$(call Build/sysupgrade-tar,rootfs=$@.rootfs.ubi)
-	rm -f "$@.rootfs.ubi"
+	rm -f "$@.rootfs.ubi" "$@.rootfs.squashfs"
 endef
 
 define Device/Default
@@ -87,11 +98,30 @@ define Device/Default
   KERNEL_SUFFIX := .itb
   KERNEL_INITRAMFS_SUFFIX := .itb
   DEVICE_DTS_DIR := $(DTS_DIR)/zte
+  DEVICE_IMG_PREFIX := $(IMG_PREFIX)-$(1)
+  ZTE_ONU_HEADER_LAYOUT :=
   IMAGES :=
 endef
 
+ZX279132_COMMUNITY_MKS := \
+	$(TOPDIR)/target/linux/zte/image/boards/community/zte_g100.mk \
+	$(TOPDIR)/target/linux/zte/image/boards/community/zte_g100-nowifi.mk \
+	$(TOPDIR)/target/linux/zte/image/boards/community/zte_g301.mk \
+	$(TOPDIR)/target/linux/zte/image/boards/community/zte_g7615a.mk \
+	$(TOPDIR)/target/linux/zte/image/boards/community/zte_g7615a-nowifi.mk \
+	$(TOPDIR)/target/linux/zte/image/boards/community/zte_hx5_fm1pro.mk \
+	$(TOPDIR)/target/linux/zte/image/boards/community/zte_hx5_fm1pro-nowifi.mk \
+	$(TOPDIR)/target/linux/zte/image/boards/community/cmdc_hx5-fm1pro.mk \
+	$(TOPDIR)/target/linux/zte/image/boards/community/cmdc_hx5-fm1pro-nowifi.mk
+
+ifeq ($(SUBTARGET),zx279133)
 include routers.mk
+endif
 include pon-onus.mk
--include $(sort $(wildcard $(TOPDIR)/target/linux/zte/image/boards/*.mk $(TOPDIR)/target/linux/zte/image/boards/community/*.mk))
+ifeq ($(SUBTARGET),zx279132)
+-include $(sort $(ZX279132_COMMUNITY_MKS))
+else
+-include $(sort $(filter-out $(ZX279132_COMMUNITY_MKS),$(wildcard $(TOPDIR)/target/linux/zte/image/boards/*.mk $(TOPDIR)/target/linux/zte/image/boards/community/*.mk)))
+endif
 
 $(eval $(call BuildImage))

@@ -25,7 +25,6 @@
 #include <string.h>
 #include <sys/file.h>
 #include <sys/ioctl.h>
-#include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #ifdef __linux__
@@ -35,10 +34,10 @@
 #include <time.h>
 #include <unistd.h>
 
-#define ZTE_SEDDR_TELEMETRY_MAGIC	0x5a53514dU /* "ZSQM" */
-#define ZTE_SEDDR_TELEMETRY_VERSION	1U
-#define NPU_CTL_DEV_PATH		"/dev/zx279133-ctl"
-#define SEDDR_DEV_PATH			"/dev/zx279133-seddr"
+#include <zte/nnp_uapi.h>
+
+#define NPU_CTL_DEV_PATH		NNP_DEV_PATH
+#define AUTORATE_ARGS_PATH		"/var/run/sqm-npu-autorate.args"
 #define STATE_OUT_PATH			"/var/run/sqm-npu-autorate.state"
 #define STATE_TMP_PATH			"/var/run/sqm-npu-autorate.state.tmp"
 #define GUARD_FLAG_PATH			"/var/run/sqm-npu-mac-guard.enable"
@@ -49,38 +48,8 @@
 #define MAX_PORTS			8
 #define MAX_REFLECTORS			8
 
-#ifndef ZTE_NPU_CTL_IOC_MAGIC
-#define ZTE_NPU_CTL_VERSION		2U
-#define ZTE_NPU_CTL_IOC_MAGIC		'N'
-#define ZTE_NPU_QOS_OP_SET_SHAPER	1U
-
-struct zte_npu_qos_op_req {
-	uint32_t version;
-	uint32_t op;
-	char     ifname[16];
-	uint8_t  queue;
-	uint8_t  strict_queue;
-	uint16_t reserved;
-	uint32_t rate_kbps;
-	uint32_t cap_raw;
-	uint32_t flags_mask;
-	uint32_t flags_val;
-	uint32_t reserved2;
-	uint32_t weights[8];
-};
-
-#define ZTE_NPU_CTL_IOC_QOS_OP		_IOW(ZTE_NPU_CTL_IOC_MAGIC, 0x05, struct zte_npu_qos_op_req)
-
-struct zte_npu_sqm_cmd_req {
-	uint32_t version;
-	uint32_t flags;
-	uint32_t len;
-	uint32_t reserved;
-	uint64_t buf_ptr;
-};
-
-#define ZTE_NPU_CTL_IOC_SQM_CMD		_IOW(ZTE_NPU_CTL_IOC_MAGIC, 0x08, struct zte_npu_sqm_cmd_req)
-#endif
+_Static_assert(sizeof(struct zte_npu_qos_op_req) == 80,
+	       "zte_npu_qos_op_req ABI size mismatch");
 
 #ifdef ZTE_CORE_MULTICALL
 extern int sqm_npu_ctl_main(int argc, char **argv);
@@ -89,27 +58,16 @@ extern void sqm_hist_lock_release(int tok);
 extern const char *zc_rel_path(const char *abs_path, char *buf, size_t buf_sz);
 #endif
 
-struct zte_seddr_sqm_telemetry {
-	uint32_t magic;
-	uint32_t version;
-	uint32_t seq;
-	uint32_t flags;
-	uint64_t mono_ns;
-	uint64_t ul_tx_bytes;
-	uint64_t dl_tx_bytes;
-	uint32_t usch_red_qlen_max;
-	uint32_t ssch_red_qlen_max;
-	uint32_t usch_red_qlen_sum;
-	uint32_t ssch_red_qlen_sum;
-	uint32_t plcr_active_buckets;
-	uint32_t plcr_max_buckets;
-	uint64_t rx_sqm_port_hints;
-	uint16_t usch_q_blocks[8];
-	uint16_t ssch_q_blocks[8];
-};
+/* Older kernels leave the source masks clear. */
+#ifndef ZTE_NPU_QOS_TELEM_DL_SHIFT
+#define ZTE_NPU_QOS_TELEM_DL_SHIFT	16U
+#endif
+#ifndef ZTE_NPU_QOS_TELEM_SOURCES_MASK
+#define ZTE_NPU_QOS_TELEM_SOURCES_MASK	(0xffffffU << 8)
+#endif
 
-_Static_assert(sizeof(struct zte_seddr_sqm_telemetry) == 104,
-	       "zte_seddr_sqm_telemetry ABI size mismatch");
+_Static_assert(sizeof(struct zte_npu_qos_telemetry) == 96,
+	       "zte_npu_qos_telemetry ABI size mismatch");
 
 struct icmp_echo_pkt {
 	uint8_t type;
@@ -123,6 +81,7 @@ struct icmp_echo_pkt {
 struct port_set {
 	char names[MAX_PORTS][32];
 	int tx_fds[MAX_PORTS];
+	uint32_t tx_valid;
 	int count;
 };
 
@@ -401,21 +360,31 @@ static void close_port_set(struct port_set *ps)
 	}
 }
 
-static uint64_t read_port_set_tx_bytes(const struct port_set *ps)
+static uint64_t read_port_set_tx_bytes(struct port_set *ps)
 {
 	uint64_t sum = 0;
 
+	ps->tx_valid = 0;
+
 	for (int i = 0; i < ps->count; i++) {
-		char buf[40];
+		char buf[40], *end;
+		uint64_t bytes;
 		ssize_t n;
 
 		if (ps->tx_fds[i] < 0)
 			continue;
-		n = pread(ps->tx_fds[i], buf, sizeof(buf) - 1, 0);
-		if (n <= 0)
+		do {
+			n = pread(ps->tx_fds[i], buf, sizeof(buf) - 1, 0);
+		} while (n < 0 && errno == EINTR && !g_stop);
+		if (n <= 0 || buf[0] < '0' || buf[0] > '9')
 			continue;
 		buf[n] = '\0';
-		sum += strtoull(buf, NULL, 10);
+		errno = 0;
+		bytes = strtoull(buf, &end, 10);
+		if (errno || (*end && strcmp(end, "\n")))
+			continue;
+		ps->tx_valid |= 1U << i;
+		sum += bytes;
 	}
 	return sum;
 }
@@ -443,7 +412,7 @@ static int autorate_ctl_ioctl(int ctl_fd, unsigned long req, void *arg)
 static int write_npu_qos_rate(int ctl_fd, const struct port_set *ps,
 			      uint32_t target_kbps, uint32_t current_kbps,
 			      uint32_t base_kbps, uint32_t min_kbps,
-			      uint32_t max_kbps, uint32_t q0_pct)
+			      uint32_t max_kbps, const uint32_t q_caps[8])
 {
 	uint32_t diff, thresh;
 	bool force_edge;
@@ -466,112 +435,136 @@ static int write_npu_qos_rate(int ctl_fd, const struct port_set *ps,
 			return 0;
 	}
 
-	uint32_t q0_kbps = 0U;
-	if (q0_pct > 0U && base_kbps > 0U &&
-	    (((uint64_t)base_kbps * (uint64_t)q0_pct) / 100ULL) >= 64ULL) {
-		q0_kbps = (uint32_t)(((uint64_t)target_kbps * (uint64_t)q0_pct) / 100ULL);
-		if (q0_kbps < 64U)
-			q0_kbps = 64U;
-	}
-
 	for (int i = 0; i < ps->count; i++) {
 		struct zte_npu_qos_op_req req;
 
 		memset(&req, 0, sizeof(req));
-		req.version = ZTE_NPU_CTL_VERSION;
+		req.version = NNP_UAPI_VERSION;
 		req.op = ZTE_NPU_QOS_OP_SET_SHAPER;
 		snprintf(req.ifname, sizeof(req.ifname), "%.15s", ps->names[i]);
-		req.queue = 8U;
+		req.queue = 0xffU;
 		req.rate_kbps = target_kbps;
 		req.cap_raw = 0U;
-		if (autorate_ctl_ioctl(ctl_fd, ZTE_NPU_CTL_IOC_QOS_OP, &req) == 0) {
+		if (autorate_ctl_ioctl(ctl_fd, NNP_IOC_QOS_OP, &req) == 0) {
 			any_ok = true;
-			if (q0_kbps >= 64U) {
-				req.queue = 0U;
-				req.rate_kbps = q0_kbps;
-				(void)autorate_ctl_ioctl(ctl_fd, ZTE_NPU_CTL_IOC_QOS_OP, &req);
+			if (q_caps && base_kbps > 0U) {
+				for (uint32_t q = 0; q < 8U; q++) {
+					uint32_t pct = q_caps[q];
+					uint32_t cap_kbps;
+
+					if (pct == 0U)
+						continue;
+					if (pct > 100U)
+						pct = 100U;
+					if ((((uint64_t)base_kbps * (uint64_t)pct) / 100ULL) < 64ULL)
+						continue;
+					cap_kbps = (uint32_t)(((uint64_t)target_kbps * (uint64_t)pct) / 100ULL);
+					if (cap_kbps < 64U)
+						cap_kbps = 64U;
+					req.op = ZTE_NPU_QOS_OP_SET_SHAPER;
+					req.queue = (uint8_t)q;
+					req.rate_kbps = cap_kbps;
+					(void)autorate_ctl_ioctl(ctl_fd, NNP_IOC_QOS_OP, &req);
+				}
 			}
 		}
 	}
 	return any_ok ? 1 : -1;
 }
 
-static bool
-read_seddr_snapshot(const volatile struct zte_seddr_sqm_telemetry *map,
-		    struct zte_seddr_sqm_telemetry *snap)
+static int write_npu_dl_pipe_rate(int ctl_fd, const struct port_set *lan_ports,
+				  uint32_t target_kbps,
+				  uint32_t current_kbps, uint32_t base_kbps,
+				  uint32_t min_kbps, uint32_t max_kbps,
+				  bool ecn_ce_mark, uint32_t ecn_cir_pct)
 {
-	if (!map)
-		return false;
-
-	for (int tries = 0; tries < 8; tries++) {
-		uint32_t s1, s2;
-
-		s1 = __atomic_load_n(&map->seq, __ATOMIC_ACQUIRE);
-		if (s1 & 1U)
-			continue;
-		memcpy(snap, (const void *)map, sizeof(*snap));
-		__atomic_thread_fence(__ATOMIC_ACQUIRE);
-		s2 = __atomic_load_n(&map->seq, __ATOMIC_RELAXED);
-		if (s1 == s2 && snap->magic == ZTE_SEDDR_TELEMETRY_MAGIC &&
-		    snap->version == ZTE_SEDDR_TELEMETRY_VERSION)
-			return true;
-	}
-	return false;
+	(void)ecn_ce_mark;
+	(void)ecn_cir_pct;
+	return write_npu_qos_rate(ctl_fd, lan_ports, target_kbps, current_kbps,
+				  base_kbps, min_kbps, max_kbps, NULL);
 }
 
 static bool
-autorate_sample_counters(const volatile struct zte_seddr_sqm_telemetry *seddr_map,
-			 const struct port_set *wan_ports,
-			 const struct port_set *lan_ports,
-			 bool *have_seddr,
-			 uint64_t *prev_seddr_ns,
+read_qos_telemetry(int ctl_fd, struct zte_npu_qos_telemetry *snap)
+{
+	memset(snap, 0, sizeof(*snap));
+	if (autorate_ctl_ioctl(ctl_fd, NNP_IOC_GET_QOS_TELEMETRY, snap) != 0)
+		return false;
+	return snap->version == NNP_UAPI_VERSION &&
+	       (snap->flags & ZTE_NPU_QOS_TELEM_F_HW_READY) != 0U &&
+	       snap->mono_ns != 0ULL;
+}
+
+static bool
+autorate_sample_counters(int ctl_fd,
+			 struct port_set *wan_ports,
+			 struct port_set *lan_ports,
+			 bool *have_telem, uint32_t *prev_sources,
+			 uint64_t *prev_telem_ns,
 			 uint64_t *prev_ul_b, uint64_t *prev_dl_b,
 			 uint64_t *prev_ns, uint64_t now_ns,
 			 uint64_t *dt_ns_out,
 			 uint64_t *d_ul_out, uint64_t *d_dl_out,
 			 uint32_t *ul_qlen_out, uint32_t *dl_qlen_out)
 {
-	struct zte_seddr_sqm_telemetry snap;
+	struct zte_npu_qos_telemetry snap;
 	uint64_t ul_b, dl_b, dt_ns;
 
 	*ul_qlen_out = 0U;
 	*dl_qlen_out = 0U;
 
-	if (seddr_map) {
-		if (read_seddr_snapshot(seddr_map, &snap)) {
-			if (!*have_seddr || snap.mono_ns == 0ULL) {
-				*have_seddr = true;
-				*prev_seddr_ns = snap.mono_ns;
-				*prev_ul_b = snap.ul_tx_bytes;
-				*prev_dl_b = snap.dl_tx_bytes;
-				*prev_ns = now_ns;
-				return false;
-			}
-			/*
-			 * Kernel updates SE-DDR telemetry asynchronously at ~1 Hz.
-			 * Wait for a fresh mono_ns tick instead of treating a stale
-			 * duplicate snapshot as zero traffic (false idle) or using
-			 * mismatched userspace dt_ns (2x..5x false load spikes).
-			 */
-			if (snap.mono_ns <= *prev_seddr_ns)
-				return false;
-			dt_ns = snap.mono_ns - *prev_seddr_ns;
-			*prev_seddr_ns = snap.mono_ns;
-			ul_b = snap.ul_tx_bytes;
-			dl_b = snap.dl_tx_bytes;
+	if (read_qos_telemetry(ctl_fd, &snap)) {
+		uint32_t sources = snap.flags & ZTE_NPU_QOS_TELEM_SOURCES_MASK;
+
+		/* A cached sample can predate a WAN switch, even on daemon
+		 * startup. Never subtract totals belonging to different ports.
+		 */
+		if (!*have_telem || sources != *prev_sources) {
+			*have_telem = true;
+			*prev_sources = sources;
+			*prev_telem_ns = snap.mono_ns;
+			*prev_ul_b = snap.ul_tx_bytes;
+			*prev_dl_b = snap.dl_tx_bytes;
+			*prev_ns = now_ns;
+			return false;
+		}
+		/*
+		 * Kernel caches QoS telemetry for 100 ms; skip duplicate mono_ns
+		 * snapshots so fast retry loops never mistake cached counters for
+		 * zero traffic or mismatched dt_ns.
+		 */
+		if (snap.mono_ns <= *prev_telem_ns)
+			return false;
+		dt_ns = snap.mono_ns - *prev_telem_ns;
+		*prev_telem_ns = snap.mono_ns;
+		ul_b = snap.ul_tx_bytes;
+		dl_b = snap.dl_tx_bytes;
+		if (snap.flags & ZTE_NPU_QOS_TELEM_F_RED_VALID) {
 			*ul_qlen_out = snap.usch_red_qlen_max;
 			*dl_qlen_out = snap.ssch_red_qlen_max;
-		} else if (*have_seddr) {
-			return false;
-		} else {
-			dt_ns = (now_ns > *prev_ns) ? (now_ns - *prev_ns) : 1000000000ULL;
-			ul_b = read_port_set_tx_bytes(wan_ports);
-			dl_b = read_port_set_tx_bytes(lan_ports);
 		}
+	} else if (*have_telem) {
+		/* Re-baseline cleanly onto sysfs without cross-source subtraction. */
+		*have_telem = false;
+		*prev_telem_ns = 0ULL;
+		*prev_ul_b = read_port_set_tx_bytes(wan_ports);
+		*prev_dl_b = read_port_set_tx_bytes(lan_ports);
+		*prev_ns = now_ns;
+		return false;
 	} else {
+		uint32_t wan_valid = wan_ports->tx_valid;
+		uint32_t lan_valid = lan_ports->tx_valid;
+
 		dt_ns = (now_ns > *prev_ns) ? (now_ns - *prev_ns) : 1000000000ULL;
 		ul_b = read_port_set_tx_bytes(wan_ports);
 		dl_b = read_port_set_tx_bytes(lan_ports);
+		/* A failed sysfs read or its recovery changes the sum's members. */
+		if (wan_valid != wan_ports->tx_valid || lan_valid != lan_ports->tx_valid) {
+			*prev_ul_b = ul_b;
+			*prev_dl_b = dl_b;
+			*prev_ns = now_ns;
+			return false;
+		}
 	}
 
 	*dt_ns_out = dt_ns ? dt_ns : 1000000000ULL;
@@ -589,7 +582,8 @@ static void autorate_idle_recover_step(int ctl_fd,
 				       uint32_t base_up, uint32_t base_down,
 				       uint32_t min_up, uint32_t max_up,
 				       uint32_t min_down, uint32_t max_down,
-				       uint32_t q0_pct,
+				       const uint32_t q_caps[8], bool dl_use_plcr,
+				       bool ecn_ce_mark, uint32_t ecn_cir_pct,
 				       uint32_t *cur_up, uint32_t *cur_down,
 				       uint32_t *applied_up, uint32_t *applied_down)
 {
@@ -605,7 +599,7 @@ static void autorate_idle_recover_step(int ctl_fd,
 		}
 		int wr = write_npu_qos_rate(ctl_fd, wan_ports, next_up,
 					    *applied_up, base_up, min_up,
-					    max_up, q0_pct);
+					    max_up, q_caps);
 		if (wr >= 0) {
 			*cur_up = next_up;
 			if (wr > 0)
@@ -622,9 +616,14 @@ static void autorate_idle_recover_step(int ctl_fd,
 		} else {
 			next_down = base_down;
 		}
-		int wr = write_npu_qos_rate(ctl_fd, lan_ports, next_down,
+		int wr = dl_use_plcr ?
+			 write_npu_dl_pipe_rate(ctl_fd, lan_ports, next_down,
+						*applied_down, base_down,
+						min_down, max_down,
+						ecn_ce_mark, ecn_cir_pct) :
+			 write_npu_qos_rate(ctl_fd, lan_ports, next_down,
 					    *applied_down, base_down, min_down,
-					    max_down, 0U);
+					    max_down, NULL);
 		if (wr >= 0) {
 			*cur_down = next_down;
 			if (wr > 0)
@@ -715,7 +714,8 @@ static int open_icmp_socket(int family, bool *is_raw)
 	return -1;
 }
 
-static uint32_t
+/* Positive RTT, zero for a sent probe that expired, negative on local error. */
+static int
 probe_icmp_rtt_us(int fd4, bool raw4, int fd6, bool raw6,
 		  const struct reflector_addr *dst,
 		  uint16_t ident, uint16_t seq)
@@ -730,12 +730,12 @@ probe_icmp_rtt_us(int fd4, bool raw4, int fd6, bool raw6,
 	uint64_t t0, deadline;
 
 	if (!dst)
-		return 0;
+		return -1;
 	is_v6 = (dst->family == AF_INET6);
 	fd = is_v6 ? fd6 : fd4;
 	is_raw = is_v6 ? raw6 : raw4;
 	if (fd < 0)
-		return 0;
+		return -1;
 
 	memset(&addr, 0, sizeof(addr));
 	if (is_v6) {
@@ -764,7 +764,7 @@ probe_icmp_rtt_us(int fd4, bool raw4, int fd6, bool raw6,
 
 	if (sendto(fd, &req, sizeof(req), 0,
 		   (struct sockaddr *)&addr, addr_len) < 0)
-		return 0;
+		return -1;
 
 	deadline = t0 + 750000000ULL;
 	while (!g_stop) {
@@ -772,26 +772,31 @@ probe_icmp_rtt_us(int fd4, bool raw4, int fd6, bool raw6,
 		struct sockaddr_storage from;
 		socklen_t flen = sizeof(from);
 		uint64_t now = monotonic_ns();
-		int timeout_ms;
+		int timeout_ms, ready;
 		ssize_t n;
 		size_t off = 0;
 
 		if (now >= deadline)
 			break;
-		timeout_ms = (int)((deadline - now) / 1000000ULL);
-		if (timeout_ms < 1)
-			timeout_ms = 1;
+		timeout_ms = (int)((deadline - now + 999999ULL) / 1000000ULL);
 
 		pfd.fd = fd;
 		pfd.events = POLLIN;
 		pfd.revents = 0;
-		if (poll(&pfd, 1, timeout_ms) <= 0)
-			break;
+		ready = poll(&pfd, 1, timeout_ms);
+		if (ready < 0 && errno == EINTR)
+			continue;
+		if (!ready)
+			return 0;
+		if (ready < 0 || !(pfd.revents & POLLIN))
+			return -1;
 
 		n = recvfrom(fd, rbuf, sizeof(rbuf), MSG_DONTWAIT,
 			     (struct sockaddr *)&from, &flen);
+		if (n < 0 && (errno == EINTR || errno == EAGAIN))
+			continue;
 		if (n <= 0)
-			break;
+			return -1;
 		if (is_v6) {
 			const struct sockaddr_in6 *f6 = (const struct sockaddr_in6 *)&from;
 
@@ -835,11 +840,11 @@ probe_icmp_rtt_us(int fd4, bool raw4, int fd6, bool raw6,
 		if (now > t0) {
 			uint64_t rtt_us = (now - t0) / 1000ULL;
 
-			return rtt_us > 0 ? (uint32_t)rtt_us : 1U;
+			return rtt_us > 0 ? (int)rtt_us : 1;
 		}
-		return 1U;
+		return 1;
 	}
-	return 0;
+	return g_stop ? -1 : 0;
 }
 
 static void write_state_file(const char *zone, uint32_t load_pct,
@@ -857,13 +862,13 @@ static void write_state_file(const char *zone, uint32_t load_pct,
 	len = snprintf(line, sizeof(line),
 		       "running=1 state=%s load_pct=%u ach_kbps=%u ul_kbps=%u dl_kbps=%u "
 		       "rtt_ms=%.1f base_ms=%.1f delta_ms=%.1f "
-		       "ul_load_pct=%u dl_load_pct=%u ul_qlen=%u dl_qlen=%u seddr=%d\n",
+		       "ul_load_pct=%u dl_load_pct=%u ul_qlen=%u dl_qlen=%u seddr=%d pid=%d\n",
 		       zone, load_pct, ach_kbps, ul_kbps, dl_kbps,
 		       (double)rtt_us / 1000.0,
 		       (double)base_us / 1000.0,
 		       (double)delta_us / 1000.0,
 		       ul_load_pct, dl_load_pct, ul_qlen, dl_qlen,
-		       seddr_ok ? 1 : 0);
+		       seddr_ok ? 1 : 0, (int)getpid());
 	if (len > 0) {
 		ssize_t wr = write(fd, line, (size_t)len);
 		(void)wr;
@@ -873,24 +878,24 @@ static void write_state_file(const char *zone, uint32_t load_pct,
 }
 
 #ifdef ZTE_CORE_UNIT_TEST
-bool zte_autorate_test_sample(const volatile struct zte_seddr_sqm_telemetry *seddr_map,
-			      bool *have_seddr,
-			      uint64_t *prev_seddr_ns,
+bool zte_autorate_test_sample(int ctl_fd,
+			      bool *have_telem, uint32_t *prev_sources,
+			      uint64_t *prev_telem_ns,
 			      uint64_t *prev_ul_b, uint64_t *prev_dl_b,
 			      uint64_t *prev_ns, uint64_t now_ns,
 			      uint64_t *dt_ns_out,
-			      uint64_t *d_ul_out, uint64_t *d_dl_out)
+			      uint64_t *d_ul_out, uint64_t *d_dl_out,
+			      uint32_t *ul_qlen_out, uint32_t *dl_qlen_out)
 {
 	struct port_set empty_ps;
-	uint32_t uq = 0, dq = 0;
 
 	init_port_set(&empty_ps, "none");
-	return autorate_sample_counters(seddr_map, &empty_ps, &empty_ps,
-					have_seddr, prev_seddr_ns,
+	return autorate_sample_counters(ctl_fd, &empty_ps, &empty_ps,
+					have_telem, prev_sources, prev_telem_ns,
 					prev_ul_b, prev_dl_b,
 					prev_ns, now_ns, dt_ns_out,
 					d_ul_out, d_dl_out,
-					&uq, &dq);
+					ul_qlen_out, dl_qlen_out);
 }
 
 void zte_autorate_test_idle_step(int ctl_fd, const char *wan_if, const char *lan_if,
@@ -902,12 +907,14 @@ void zte_autorate_test_idle_step(int ctl_fd, const char *wan_if, const char *lan
 				 uint32_t *applied_up, uint32_t *applied_down)
 {
 	struct port_set wp, lp;
+	uint32_t q_caps[8] = { q0_pct };
 
 	init_port_set(&wp, wan_if);
 	init_port_set(&lp, lan_if);
 	autorate_idle_recover_step(ctl_fd, &wp, &lp, base_up, base_down,
 				   min_up, max_up, min_down, max_down,
-				   q0_pct, cur_up, cur_down,
+				   q_caps, false, false, 85U,
+				   cur_up, cur_down,
 				   applied_up, applied_down);
 	close_port_set(&wp);
 	close_port_set(&lp);
@@ -952,10 +959,10 @@ static void sync_plcr_caps(int ctl_fd, uint32_t ds_mode,
 
 	struct zte_npu_sqm_cmd_req req;
 	memset(&req, 0, sizeof(req));
-	req.version = ZTE_NPU_CTL_VERSION;
+	req.version = NNP_UAPI_VERSION;
 	req.len = (uint32_t)n;
 	req.buf_ptr = (uint64_t)(uintptr_t)cmd;
-	if (ioctl(ctl_fd, ZTE_NPU_CTL_IOC_SQM_CMD, &req) == 0) {
+	if (ioctl(ctl_fd, NNP_IOC_SQM_CMD, &req) == 0) {
 		*last_plcr_down = applied_down;
 		*last_plcr_ns = now_ns;
 	}
@@ -1027,14 +1034,36 @@ int main(int argc, char **argv)
 	uint32_t q0_pct = argc > 13 ? (uint32_t)strtoul(argv[13], NULL, 10) : 0U;
 	if (q0_pct > 100U)
 		q0_pct = 100U;
+	uint32_t q_caps[8] = { 0 };
+	q_caps[0] = q0_pct;
+	if (argc > 17 && argv[17] && argv[17][0]) {
+		char cbuf[128], *csave = NULL;
+		int cidx = 0;
+
+		memset(q_caps, 0, sizeof(q_caps));
+		snprintf(cbuf, sizeof(cbuf), "%s", argv[17]);
+		for (char *ct = strtok_r(cbuf, " \t,;", &csave);
+		     ct && cidx < 8;
+		     ct = strtok_r(NULL, " \t,;", &csave), cidx++) {
+			unsigned long cv = strtoul(ct, NULL, 10);
+
+			q_caps[cidx] = (uint32_t)(cv > 100UL ? 100UL : cv);
+		}
+	}
+	bool dl_use_plcr = argc > 14 ? (strtoul(argv[14], NULL, 10) != 0UL) : false;
+	bool ecn_ce_mark = argc > 15 ? (strtoul(argv[15], NULL, 10) != 0UL) : true;
+	uint32_t ecn_cir_pct = argc > 16 ? (uint32_t)strtoul(argv[16], NULL, 10) : 85U;
+	if (ecn_cir_pct < 50U)
+		ecn_cir_pct = 50U;
+	if (ecn_cir_pct > 100U)
+		ecn_cir_pct = 100U;
 
 	struct reflector_addr reflectors[MAX_REFLECTORS];
 	int refl_cnt = 0, refl_idx = 0;
 	bool has_v4_refl = false, has_v6_refl = false;
 	struct port_set wan_ports, lan_ports;
-	int ctl_fd = -1, seddr_fd = -1, icmp4_fd = -1, icmp6_fd = -1;
+	int ctl_fd = -1, icmp4_fd = -1, icmp6_fd = -1;
 	bool icmp4_raw = false, icmp6_raw = false;
-	const volatile struct zte_seddr_sqm_telemetry *seddr_map = NULL;
 
 	if (base_up == 0 && base_down == 0)
 		return 0;
@@ -1052,14 +1081,6 @@ int main(int argc, char **argv)
 	init_port_set(&wan_ports, wan_arg);
 	init_port_set(&lan_ports, lan_arg);
 	ctl_fd = open(NPU_CTL_DEV_PATH, O_RDWR | O_CLOEXEC);
-
-	seddr_fd = open(SEDDR_DEV_PATH, O_RDONLY | O_CLOEXEC);
-	if (seddr_fd >= 0) {
-		void *m = mmap(NULL, 4096, PROT_READ, MAP_SHARED, seddr_fd, 0);
-
-		if (m != MAP_FAILED)
-			seddr_map = (const volatile struct zte_seddr_sqm_telemetry *)m;
-	}
 
 	if (has_v4_refl)
 		icmp4_fd = open_icmp_socket(AF_INET, &icmp4_raw);
@@ -1083,16 +1104,19 @@ int main(int argc, char **argv)
 	uint16_t icmp_ident = (uint16_t)(getpid() & 0xffff);
 	uint16_t icmp_seq = 1;
 
-	struct zte_seddr_sqm_telemetry snap;
-	bool have_seddr = read_seddr_snapshot(seddr_map, &snap);
-	uint64_t prev_seddr_ns = have_seddr ? snap.mono_ns : 0ULL;
+	struct zte_npu_qos_telemetry snap;
+	bool have_telem = read_qos_telemetry(ctl_fd, &snap);
+	uint32_t prev_sources = have_telem ? (snap.flags & ZTE_NPU_QOS_TELEM_SOURCES_MASK) : 0U;
+	uint64_t prev_telem_ns = have_telem ? snap.mono_ns : 0ULL;
 	uint64_t prev_ns = monotonic_ns();
-	uint64_t prev_ul_b = have_seddr ? snap.ul_tx_bytes : read_port_set_tx_bytes(&wan_ports);
-	uint64_t prev_dl_b = have_seddr ? snap.dl_tx_bytes : read_port_set_tx_bytes(&lan_ports);
+	uint64_t prev_ul_b = have_telem ? snap.ul_tx_bytes : read_port_set_tx_bytes(&wan_ports);
+	uint64_t prev_dl_b = have_telem ? snap.dl_tx_bytes : read_port_set_tx_bytes(&lan_ports);
 
 	sleep_ms_interruptible(1000);
 
 	while (!g_stop) {
+		if (access(AUTORATE_ARGS_PATH, F_OK) != 0)
+			break;
 		maybe_sync_mac_policies(&last_min_stamp);
 		maybe_flush_mac_history(&hs, false);
 
@@ -1116,12 +1140,26 @@ int main(int argc, char **argv)
 		uint32_t ul_load_pct = 0, dl_load_pct = 0, load_pct = 0;
 		uint32_t ul_qlen = 0, dl_qlen = 0;
 
-		if (!autorate_sample_counters(seddr_map, &wan_ports, &lan_ports,
-					      &have_seddr, &prev_seddr_ns,
+		bool was_telem = have_telem;
+		uint32_t sources = prev_sources;
+		if (!autorate_sample_counters(ctl_fd, &wan_ports, &lan_ports,
+					      &have_telem, &prev_sources, &prev_telem_ns,
 					      &prev_ul_b, &prev_dl_b,
 					      &prev_ns, now_ns, &dt_ns,
 					      &d_ul, &d_dl,
 					      &ul_qlen, &dl_qlen)) {
+			/* Keep the WAN RTT history for a LAN-only counter change.
+			 * A new uplink can have a different unloaded path delay.
+			 */
+			if ((sources ^ prev_sources) & ~(0xffU << ZTE_NPU_QOS_TELEM_DL_SHIFT)) {
+				memset(refl_base_rtt_us, 0, sizeof(refl_base_rtt_us));
+				last_idle_probe_ns = 0;
+				last_cut_ns = 0;
+			}
+			if (!have_telem || !was_telem || sources != prev_sources) {
+				consec_timeouts = 0;
+				alarm_score = 0;
+			}
 			sleep_ms_interruptible(150);
 			continue;
 		}
@@ -1136,13 +1174,16 @@ int main(int argc, char **argv)
 			dl_load_pct = (uint32_t)(((uint64_t)dl_kbps_ach * 100ULL) / applied_down);
 		load_pct = (ul_load_pct > dl_load_pct) ? ul_load_pct : dl_load_pct;
 
-		if (load_pct < 25U && ul_qlen == 0 && dl_qlen == 0) {
+		/* Keep both queue depths in status, but act only on shaped directions. */
+		if (load_pct < 25U && (!base_up || ul_qlen == 0) &&
+		    (!base_down || dl_qlen == 0)) {
 			consec_timeouts = 0;
 			alarm_score = 0;
 			autorate_idle_recover_step(ctl_fd, &wan_ports, &lan_ports,
 						   base_up, base_down,
 						   min_up, max_up, min_down, max_down,
-						   q0_pct,
+						   q_caps, dl_use_plcr,
+						   ecn_ce_mark, ecn_cir_pct,
 						   &cur_up, &cur_down,
 						   &applied_up, &applied_down);
 			sync_plcr_caps(ctl_fd, ds_mode, ds_bt_pct, ds_bulk_pct,
@@ -1160,12 +1201,14 @@ int main(int argc, char **argv)
 			    (refl_base_rtt_us[refl_idx] == 0 ||
 			     (now_ns - last_idle_probe_ns) >= 20000000000ULL)) {
 				int cur_idx = refl_idx;
+				int probe;
 
 				refl_idx = (refl_idx + 1) % refl_cnt;
-				idle_rtt = probe_icmp_rtt_us(icmp4_fd, icmp4_raw,
-							     icmp6_fd, icmp6_raw,
-							     &reflectors[cur_idx],
-							     icmp_ident, icmp_seq++);
+				probe = probe_icmp_rtt_us(icmp4_fd, icmp4_raw,
+							  icmp6_fd, icmp6_raw,
+							  &reflectors[cur_idx],
+							  icmp_ident, icmp_seq++);
+				idle_rtt = probe > 0 ? (uint32_t)probe : 0U;
 				last_idle_probe_ns = now_ns;
 				if (idle_rtt > 0) {
 					uint32_t b = refl_base_rtt_us[cur_idx];
@@ -1189,16 +1232,17 @@ int main(int argc, char **argv)
 			write_state_file("idle", load_pct, ul_load_pct, dl_load_pct,
 					 ach_kbps, applied_up, applied_down,
 					 idle_rtt ? idle_rtt : rep_base, rep_base, 0,
-					 ul_qlen, dl_qlen, have_seddr);
+					 ul_qlen, dl_qlen, false);
 			sleep_ms_interruptible(5000);
 			continue;
 		}
 
 		int cur_idx = refl_idx;
-		uint32_t rtt_us = probe_icmp_rtt_us(icmp4_fd, icmp4_raw,
-						    icmp6_fd, icmp6_raw,
-						    &reflectors[cur_idx],
-						    icmp_ident, icmp_seq++);
+		int probe = probe_icmp_rtt_us(icmp4_fd, icmp4_raw,
+					      icmp6_fd, icmp6_raw,
+					      &reflectors[cur_idx],
+					      icmp_ident, icmp_seq++);
+		uint32_t rtt_us = probe > 0 ? (uint32_t)probe : 0U;
 		refl_idx = (refl_idx + 1) % refl_cnt;
 
 		const char *zone = "hold";
@@ -1237,7 +1281,11 @@ int main(int argc, char **argv)
 					alarm_score = 0;
 				}
 			}
-		} else if (icmp4_fd >= 0 || icmp6_fd >= 0) {
+		} else if (probe < 0) {
+			/* No measurement for this target, even if the other family works. */
+			consec_timeouts = 0;
+			alarm_score = 0;
+		} else {
 			/*
 			 * Severe bufferbloat (>750ms) or 100% congestion drop causes
 			 * ICMP probe timeout (rtt_us == 0). Preserve alarm_score on a
@@ -1249,7 +1297,8 @@ int main(int argc, char **argv)
 
 			consec_timeouts++;
 			if (consec_timeouts >= loss_thresh &&
-			    (load_pct >= 55U || ul_qlen >= 4U || dl_qlen >= 4U)) {
+			    (load_pct >= 55U || (base_up && ul_qlen >= 4U) ||
+			     (base_down && dl_qlen >= 4U))) {
 				trigger_alarm = true;
 				alarm_from_loss = true;
 				delta_us = dec_ms * 1000U + 1000U;
@@ -1285,7 +1334,7 @@ int main(int argc, char **argv)
 						next_up = min_up;
 					int wr = write_npu_qos_rate(ctl_fd, &wan_ports, next_up,
 								    applied_up, base_up,
-								    min_up, max_up, q0_pct);
+								    min_up, max_up, q_caps);
 					if (wr >= 0) {
 						cur_up = next_up;
 						if (wr > 0)
@@ -1296,9 +1345,14 @@ int main(int argc, char **argv)
 					uint32_t next_down = (uint32_t)(((uint64_t)cur_down * 85ULL) / 100ULL);
 					if (next_down < min_down)
 						next_down = min_down;
-					int wr = write_npu_qos_rate(ctl_fd, &lan_ports, next_down,
+					int wr = dl_use_plcr ?
+						 write_npu_dl_pipe_rate(ctl_fd, &lan_ports, next_down,
+									applied_down, base_down,
+									min_down, max_down,
+									ecn_ce_mark, ecn_cir_pct) :
+						 write_npu_qos_rate(ctl_fd, &lan_ports, next_down,
 								    applied_down, base_down,
-								    min_down, max_down, 0U);
+								    min_down, max_down, NULL);
 					if (wr >= 0) {
 						cur_down = next_down;
 						if (wr > 0)
@@ -1333,7 +1387,7 @@ int main(int argc, char **argv)
 						next_up = cap_up;
 					int wr = write_npu_qos_rate(ctl_fd, &wan_ports, next_up,
 								    applied_up, base_up,
-								    min_up, max_up, q0_pct);
+								    min_up, max_up, q_caps);
 					if (wr >= 0) {
 						cur_up = next_up;
 						if (wr > 0)
@@ -1361,9 +1415,14 @@ int main(int argc, char **argv)
 						next_down = cur_down + 1U;
 					if (next_down > cap_down)
 						next_down = cap_down;
-					int wr = write_npu_qos_rate(ctl_fd, &lan_ports, next_down,
+					int wr = dl_use_plcr ?
+						 write_npu_dl_pipe_rate(ctl_fd, &lan_ports, next_down,
+									applied_down, base_down,
+									min_down, max_down,
+									ecn_ce_mark, ecn_cir_pct) :
+						 write_npu_qos_rate(ctl_fd, &lan_ports, next_down,
 								    applied_down, base_down,
-								    min_down, max_down, 0U);
+								    min_down, max_down, NULL);
 					if (wr >= 0) {
 						cur_down = next_down;
 						if (wr > 0)
@@ -1379,16 +1438,12 @@ int main(int argc, char **argv)
 		write_state_file(zone, load_pct, ul_load_pct, dl_load_pct,
 				 ach_kbps, applied_up, applied_down,
 				 rtt_us, cur_base, delta_us,
-				 ul_qlen, dl_qlen, have_seddr);
+				 ul_qlen, dl_qlen, false);
 		sleep_ms_interruptible(1000);
 	}
 
 	maybe_flush_mac_history(&hs, true);
 
-	if (seddr_map)
-		munmap((void *)seddr_map, 4096);
-	if (seddr_fd >= 0)
-		close(seddr_fd);
 	if (ctl_fd >= 0)
 		close(ctl_fd);
 	if (icmp4_fd >= 0)
