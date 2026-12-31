@@ -1,0 +1,113 @@
+#!/bin/sh
+# rpcd backend for LuCI network topology + PON drop alert
+# Read-only control-plane data: DHCP leases, iwinfo assoclist, sysfs, hotplug log.
+# No netfilter hooks, no packet interception, zero impact on NPU offload.
+
+LOG=/etc/pon-link-events.log
+STATE=/tmp/zte-pon-fttr.state
+SINCE=/var/run/pon-link-down-since
+TMPWIFI=/tmp/zte-topo-wifi.tmp
+
+jesc() {
+	printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g' | tr '\n' ' '
+}
+
+# --- PON state ---
+pon_action="unknown"
+pon_ifname="pon"
+pon_mode="-"
+pon_olt=""
+pon_auth="0"
+if [ -r "$STATE" ]; then
+	. "$STATE" 2>/dev/null
+	pon_action="${ACTION:-unknown}"
+	pon_ifname="${IFNAME:-pon}"
+	pon_mode="${PON_MODE:--}"
+	pon_olt="${OLT_EQUIPMENT_ID:-}"
+	pon_auth="${AUTH_STATUS:-0}"
+fi
+pon_up="false"
+[ "$pon_action" = "fttr_ready" ] && pon_up="true"
+down_sec=0
+if [ -r "$SINCE" ]; then
+	st="$(cat "$SINCE" 2>/dev/null)"
+	now="$(date +%s)"
+	case "$st" in
+		''|*[!0-9]*) ;;
+		*) down_sec=$((now - st)); [ "$down_sec" -ge 0 ] || down_sec=0 ;;
+	esac
+fi
+
+# --- Port status ---
+ports=""
+first=1
+for dev in /sys/class/net/*; do
+	name="${dev##*/}"
+	[ "$name" = "lo" ] && continue
+	[ -r "$dev/operstate" ] || continue
+	op="$(cat "$dev/operstate" 2>/dev/null)"
+	speed="$(cat "$dev/speed" 2>/dev/null)"
+	[ -n "$speed" ] || speed="-"
+	[ "$op" = "up" ] && upstr="true" || upstr="false"
+	item="$(printf '{"name":"%s","up":%s,"speed":"%s"}' "$(jesc "$name")" "$upstr" "$(jesc "$speed")")"
+	if [ "$first" -eq 1 ]; then ports="$item"; first=0; else ports="$ports,$item"; fi
+done
+
+# --- DHCP leases ---
+leases=""
+first=1
+if [ -r /tmp/dhcp.leases ]; then
+	while read -r exp mac ip host cid; do
+		[ -n "$mac" ] || continue
+		[ "$host" = "*" ] && host=""
+		[ -z "$host" ] && host="$mac"
+		item="$(printf '{"mac":"%s","ip":"%s","name":"%s"}' \
+			"$(jesc "$mac")" "$(jesc "$ip")" "$(jesc "$host")")"
+		if [ "$first" -eq 1 ]; then leases="$item"; first=0; else leases="$leases,$item"; fi
+	done < /tmp/dhcp.leases
+fi
+
+# --- Wireless stations ---
+wifi=""
+first=1
+if command -v iwinfo >/dev/null 2>&1; then
+	: > "$TMPWIFI"
+	for wdev in /sys/class/ieee80211/*/device/net/*; do
+		[ -d "$wdev" ] || continue
+		wif="${wdev##*/}"
+		iwinfo "$wif" assoclist 2>/dev/null | while read -r mac sig rest; do
+			case "$mac" in
+				[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:*) printf '%s|%s|%s\n' "$mac" "$sig" "$wif" ;;
+			esac
+		done >> "$TMPWIFI"
+	done
+	OLDIFS="$IFS"; IFS='|'
+	while read -r wmac wsig wif; do
+		[ -n "$wmac" ] || continue
+		item="$(printf '{"mac":"%s","signal":"%s","ifname":"%s"}' \
+			"$(jesc "$wmac")" "$(jesc "$wsig")" "$(jesc "$wif")")"
+		if [ "$first" -eq 1 ]; then wifi="$item"; first=0; else wifi="$wifi,$item"; fi
+	done < "$TMPWIFI"
+	IFS="$OLDIFS"
+	rm -f "$TMPWIFI"
+fi
+
+# --- Drop / recovery events ---
+events=""
+first=1
+if [ -r "$LOG" ]; then
+	OLDIFS="$IFS"; IFS='|'
+	while read -r ts kind detail dur olt; do
+		[ -n "$ts" ] || continue
+		item="$(printf '{"ts":"%s","kind":"%s","detail":"%s","duration":"%s","olt":"%s"}' \
+			"$(jesc "$ts")" "$(jesc "$kind")" "$(jesc "$detail")" "$(jesc "$dur")" "$(jesc "$olt")")"
+		if [ "$first" -eq 1 ]; then events="$item"; first=0; else events="$events,$item"; fi
+	done <<EOF
+$(tail -n 50 "$LOG")
+EOF
+	IFS="$OLDIFS"
+fi
+
+printf '{"pon":{"up":%s,"action":"%s","ifname":"%s","mode":"%s","olt":"%s","auth":"%s","down_sec":%s},"ports":[%s],"leases":[%s],"wifi":[%s],"events":[%s]}\n' \
+	"$pon_up" "$(jesc "$pon_action")" "$(jesc "$pon_ifname")" "$(jesc "$pon_mode")" \
+	"$(jesc "$pon_olt")" "$(jesc "$pon_auth")" "$down_sec" "$ports" "$leases" "$wifi" "$events"

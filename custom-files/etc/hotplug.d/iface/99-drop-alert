@@ -1,0 +1,15 @@
+#!/bin/sh
+# WAN / PPPoE link events (covers cases where optical link stays up but WAN drops)
+case "$INTERFACE" in
+	wan|wan6) ;;
+	*) exit 0 ;;
+esac
+case "$ACTION" in
+	ifdown|ifup-failed)
+		/usr/libexec/pon-drop-logger.sh "wan_down" "$INTERFACE" ""
+		;;
+	ifup)
+		/usr/libexec/pon-drop-logger.sh "wan_up" "$INTERFACE" ""
+		;;
+esac
+exit 0

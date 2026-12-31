@@ -1,0 +1,13 @@
+{
+	"admin/status/zte-topo": {
+		"title": "网络拓扑与链路告警",
+		"order": 15,
+		"action": {
+			"type": "view",
+			"path": "zte-topo/topo"
+		},
+		"depends": {
+			"acl": [ "luci-zte-topo" ]
+		}
+	}
+}

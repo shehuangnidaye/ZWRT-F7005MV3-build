@@ -1,0 +1,5 @@
+#!/bin/sh
+# zte-pond FTTR link events: fttr_down / fttr_ready
+# Only fires when the reported PON state actually changes (event-driven).
+[ "$ACTION" = "fttr_down" ] || [ "$ACTION" = "fttr_ready" ] || exit 0
+/usr/libexec/pon-drop-logger.sh "$ACTION" "${IFNAME:-pon0}" "${OLT_EQUIPMENT_ID:-}"

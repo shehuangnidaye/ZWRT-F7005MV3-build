@@ -1,0 +1,12 @@
+{
+	"luci-zte-topo": {
+		"description": "Read-only network topology and PON link drop/recovery events",
+		"read": {
+			"ubus": {
+				"luci.zte-topo": [
+					"get_topology"
+				]
+			}
+		}
+	}
+}
