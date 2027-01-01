@@ -1,0 +1,13 @@
+{
+	"admin/status/zte-soc": {
+		"title": "SoC 转发状态",
+		"order": 16,
+		"action": {
+			"type": "view",
+			"path": "zte-soc/status"
+		},
+		"depends": {
+			"acl": [ "luci-zte-soc" ]
+		}
+	}
+}

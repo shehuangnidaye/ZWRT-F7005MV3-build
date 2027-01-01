@@ -1,0 +1,12 @@
+{
+	"luci-zte-soc": {
+		"description": "Read-only ZX279133 NNP/NPU forwarding status telemetry",
+		"read": {
+			"ubus": {
+				"luci.zte-soc": [
+					"get_status"
+				]
+			}
+		}
+	}
+}

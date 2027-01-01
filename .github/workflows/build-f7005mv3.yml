@@ -1,4 +1,4 @@
-name: Build ZWRT F7005MV3 (7.3.10 / Prism r28 + zxsec.2 / nnp / Topo+Alert)
+name: Build ZWRT F7005MV3 (7.3.10 / Prism r28 + zxsec.2 / Topo+Alert / SoC Status)
 
 on:
   workflow_dispatch:
@@ -100,7 +100,9 @@ jobs:
           ls -lh files/etc/prism/core/sing-box
           echo "=== 合并 custom-files 到 files/ ==="
           cp -a custom-files/. files/
-          echo "=== 拓扑图与掉线告警文件核对 ==="
+          chmod 755 files/usr/libexec/rpcd/luci.zte-topo files/usr/libexec/rpcd/luci.zte-soc \
+            files/usr/libexec/pon-drop-logger.sh
+          echo "=== 拓扑图、掉线告警与 SoC 转发状态文件核对 ==="
           for f in \
             files/usr/libexec/rpcd/luci.zte-topo \
             files/usr/libexec/pon-drop-logger.sh \
@@ -108,7 +110,11 @@ jobs:
             files/etc/hotplug.d/iface/99-drop-alert \
             files/usr/share/rpcd/acl.d/luci-zte-topo.json \
             files/usr/share/luci/menu.d/luci-zte-topo.json \
-            files/www/luci-static/resources/view/zte-topo/topo.js; do
+            files/www/luci-static/resources/view/zte-topo/topo.js \
+            files/usr/libexec/rpcd/luci.zte-soc \
+            files/usr/share/rpcd/acl.d/luci-zte-soc.json \
+            files/usr/share/luci/menu.d/luci-zte-soc.json \
+            files/www/luci-static/resources/view/zte-soc/status.js; do
             [ -s "$f" ] || { echo "MISSING $f"; exit 1; }
             echo "OK $f"
           done
@@ -133,7 +139,7 @@ jobs:
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: ZWRT-F7005MV3-Prism-r28-zxsec2-TopoAlert-7.3.10
+          name: ZWRT-F7005MV3-Prism-r28-zxsec2-TopoAlert-SoCStatus-7.3.10
           path: artifacts/*
           if-no-files-found: error
           retention-days: 30

@@ -1,5 +1,5 @@
 'use strict';
-'require baseclass';
+'require view';
 'require rpc';
 'require poll';
 'require dom';
@@ -7,8 +7,7 @@
 var callTopo = rpc.declare({
 	object: 'luci.zte-topo',
 	method: 'get_topology',
-	params: [],
-	expect: {}
+	params: []
 });
 
 function esc(s) {
@@ -28,7 +27,7 @@ function isDown(kind) {
 	return /down|fail|loss/i.test(String(kind || ''));
 }
 
-return baseclass.extend({
+return View.extend({
 	title: _('网络拓扑与链路告警'),
 
 	load: function() {

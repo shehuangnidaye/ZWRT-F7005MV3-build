@@ -3,6 +3,16 @@
 # Read-only control-plane data: DHCP leases, iwinfo assoclist, sysfs, hotplug log.
 # No netfilter hooks, no packet interception, zero impact on NPU offload.
 
+# rpcd shell plugin dispatch protocol
+if [ "$1" = "list" ]; then
+	printf '{"get_topology":{}}\n'
+	exit 0
+fi
+if [ "$1" = "call" ]; then
+	[ "$2" = "get_topology" ] || { printf '{}\n'; exit 0; }
+	shift 2
+fi
+
 LOG=/etc/pon-link-events.log
 STATE=/tmp/zte-pon-fttr.state
 SINCE=/var/run/pon-link-down-since
