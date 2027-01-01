@@ -77,19 +77,36 @@ if [ -r /tmp/dhcp.leases ]; then
 	done < /tmp/dhcp.leases
 fi
 
-# --- Wireless stations ---
-wifi=""
-first=1
-if command -v iwinfo >/dev/null 2>&1; then
-	: > "$TMPWIFI"
-	for wdev in /sys/class/ieee80211/*/device/net/*; do
-		[ -d "$wdev" ] || continue
-		wif="${wdev##*/}"
+# --- Wireless stations (iwinfo CLI, fallback to ubus iwinfo plugin) ---
+wifi_assoclist() {
+	local wif="$1" out item mac sig
+	if command -v iwinfo >/dev/null 2>&1; then
 		iwinfo "$wif" assoclist 2>/dev/null | while read -r mac sig rest; do
 			case "$mac" in
 				[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:*) printf '%s|%s|%s\n' "$mac" "$sig" "$wif" ;;
 			esac
-		done >> "$TMPWIFI"
+		done
+		return 0
+	fi
+	command -v ubus >/dev/null 2>&1 || return 0
+	out="$(ubus call iwinfo assoclist "{\"device\":\"$wif\"}" 2>/dev/null)" || return 0
+	printf '%s\n' "$out" | sed 's/}, *{/\n/g' | while read -r item; do
+		mac="$(printf '%s' "$item" | sed -n 's/.*"mac"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+		sig="$(printf '%s' "$item" | sed -n 's/.*"signal"[[:space:]]*:[[:space:]]*\(-[0-9]*\).*/\1/p')"
+		case "$mac" in
+			[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:*) printf '%s|%s|%s\n' "$mac" "${sig:-0}" "$wif" ;;
+		esac
+	done
+}
+
+wifi=""
+first=1
+if command -v iwinfo >/dev/null 2>&1 || command -v ubus >/dev/null 2>&1; then
+	: > "$TMPWIFI"
+	for wdev in /sys/class/ieee80211/*/device/net/*; do
+		[ -d "$wdev" ] || continue
+		wif="${wdev##*/}"
+		wifi_assoclist "$wif" >> "$TMPWIFI"
 	done
 	OLDIFS="$IFS"; IFS='|'
 	while read -r wmac wsig wif; do

@@ -120,13 +120,34 @@ if [ -r /tmp/dhcp.leases ]; then
 	done < /tmp/dhcp.leases
 fi
 
-# --- Wi-Fi stations and band info ---
+# --- Wi-Fi stations and band info (iwinfo CLI, fallback to ubus iwinfo plugin) ---
+wifi_assoclist() {
+	local wif="$1" out item mac sig
+	if command -v iwinfo >/dev/null 2>&1; then
+		iwinfo "$wif" assoclist 2>/dev/null | while read -r mac sig rest; do
+			case "$mac" in
+				[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:*) printf '%s|%s|%s\n' "$mac" "$sig" "$wif" ;;
+			esac
+		done
+		return 0
+	fi
+	command -v ubus >/dev/null 2>&1 || return 0
+	out="$(ubus call iwinfo assoclist "{\"device\":\"$wif\"}" 2>/dev/null)" || return 0
+	printf '%s\n' "$out" | sed 's/}, *{/\n/g' | while read -r item; do
+		mac="$(printf '%s' "$item" | sed -n 's/.*"mac"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+		sig="$(printf '%s' "$item" | sed -n 's/.*"signal"[[:space:]]*:[[:space:]]*\(-[0-9]*\).*/\1/p')"
+		case "$mac" in
+			[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:*) printf '%s|%s|%s\n' "$mac" "${sig:-0}" "$wif" ;;
+		esac
+	done
+}
+
 wifi=""
 bands=""
 first=1
 bfirst=1
 tmpw=/tmp/zte-soc-wifi.tmp
-if command -v iwinfo >/dev/null 2>&1; then
+if command -v iwinfo >/dev/null 2>&1 || command -v ubus >/dev/null 2>&1; then
 	: > "$tmpw"
 	for wdev in /sys/class/ieee80211/*/device/net/*; do
 		[ -d "$wdev" ] || continue
@@ -134,25 +155,33 @@ if command -v iwinfo >/dev/null 2>&1; then
 		band="?"
 		chan="-"
 		txp="-"
-		info="$(iwinfo "$wif" info 2>/dev/null)"
-		case "$info" in
-			*'2.4 GHz'*) band="2.4 GHz" ;;
-			*'5 GHz'*)   band="5 GHz" ;;
-			*'6 GHz'*)   band="6 GHz" ;;
-		esac
-		chan="$(printf '%s\n' "$info" | awk -F: '/Channel/{gsub(/^[ \t]+/,"",$2);print $2;exit}')"
-		txp="$(printf '%s\n' "$info" | awk -F: '/TX Power/{gsub(/^[ \t]+/,"",$2);print $2;exit}')"
+		if command -v iwinfo >/dev/null 2>&1; then
+			info="$(iwinfo "$wif" info 2>/dev/null)"
+			case "$info" in
+				*'2.4 GHz'*) band="2.4 GHz" ;;
+				*'5 GHz'*)   band="5 GHz" ;;
+				*'6 GHz'*)   band="6 GHz" ;;
+			esac
+			chan="$(printf '%s\n' "$info" | awk -F: '/Channel/{gsub(/^[ \t]+/,"",$2);print $2;exit}')"
+			txp="$(printf '%s\n' "$info" | awk -F: '/TX Power/{gsub(/^[ \t]+/,"",$2);print $2;exit}')"
+		else
+			info="$(ubus call iwinfo info "{\"device\":\"$wif\"}" 2>/dev/null)"
+			freq="$(printf '%s' "$info" | sed -n 's/.*"frequency"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p')"
+			case "$freq" in
+				2[0-9][0-9][0-9]) band="2.4 GHz" ;;
+				5[0-9][0-9][0-9]) band="5 GHz" ;;
+				6[0-9][0-9][0-9]) band="6 GHz" ;;
+			esac
+			chan="$(printf '%s' "$info" | sed -n 's/.*"channel"[[:space:]]*:[[:space:]]*\([0-9]*\).*/\1/p')"
+			txp="$(printf '%s' "$info" | sed -n 's/.*"txpower"[[:space:]]*:[[:space:]]*\(-[0-9]*\|[0-9]*\).*/\1/p')"
+		fi
 		[ -n "$chan" ] || chan="-"
 		[ -n "$txp" ] || txp="-"
 		bitem="$(printf '{"iface":"%s","band":"%s","channel":"%s","txpower":"%s"}' \
 			"$(jesc "$wif")" "$(jesc "$band")" "$(jesc "$chan")" "$(jesc "$txp")")"
 		if [ "$bfirst" -eq 1 ]; then bands="$bitem"; bfirst=0; else bands="$bands,$bitem"; fi
 
-		iwinfo "$wif" assoclist 2>/dev/null | while read -r mac sig rest; do
-			case "$mac" in
-				[0-9A-Fa-f][0-9A-Fa-f]:[0-9A-Fa-f][0-9A-Fa-f]:*) printf '%s|%s|%s\n' "$mac" "$sig" "$wif" ;;
-			esac
-		done >> "$tmpw"
+		wifi_assoclist "$wif" >> "$tmpw"
 	done
 	OLDIFS="$IFS"; IFS='|'
 	while read -r wmac wsig wif; do
